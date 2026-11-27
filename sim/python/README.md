@@ -299,6 +299,41 @@ memory only after a camera observation. PPO still receives a numeric waypoint, p
 and predicted obstacle depth. Discovery is an in-place scan, not a search across blocks. Custom
 visual attributes such as color and instructions such as “go down the road” are not supported.
 
+#### Camera-derived landmarks: paired flight benchmark
+
+```sh
+nix develop path:sim --command .venv/bin/python sim/python/waypoint_landmark_eval.py \
+  --checkpoint runs/waypoint-depth-seed2/best.pt --eval-envs 48 \
+  --out reports/waypoint-landmark-comparison.json
+```
+
+The two built-in commands resolve the same text intents in both arms (no Gemma call).
+Both start with the same scripted local scan in the held-out city district and use the same frozen
+waypoint PPO. The simulator arm chooses the nearest eligible observed object and commands its
+center. The camera arm groups learned class/depth patches, associates 3D detections across views,
+and commands the nearest confirmed track's estimated surface point. Both get simulator pose as a
+localization surrogate; the camera arm does not use the simulator's identities or target coordinates
+to choose or fly to its waypoint. This is not a test of odometry or a change to the live demo.
+
+For scoring, a strict majority of a track's patch votes must name an eligible instance. A third
+flight gives PPO the true center of that *same* selected instance to test whether a better location
+would recover the miss. The JSON records recognition failures, distance from the estimate to the
+true object box, and native reach-and-hold, collision, or timeout outcomes. A different correct-class
+instance counts as valid for these generic commands; same-instance agreement is a separate metric.
+
+Held-out seed `20002`, 24 starts per command:
+
+| Command | Simulator landmark success | Camera landmark success | Wrong or unverified track | No track |
+|---|---:|---:|---:|---:|
+| Move to a car | 16/24 | 8/24 | 10/24 | 3/24 |
+| Move to a building | 21/24 | 16/24 | 7/24 | 0/24 |
+
+All 48 scans included an eligible simulator-labeled target. Of the 28 camera tracks verified as
+the requested class, none ended more than 3 m outside its target box. Of the four verified-track
+flights that failed, commanding the true center recovered one; three still failed. True centers
+also lost six of the successes, so swapping a surface point for the center is not a clean depth-only
+intervention. Recognition and association are the first bottleneck to address on this slice.
+
 ### Solvability verifier (`train.py verify`, `sim_rl/verifier.py`)
 
 Hard-case post-training samples what the pilot fails, so impossible episodes must be excluded first. A privileged-state policy would not work as the verifier: it sees the target but not the obstacles.

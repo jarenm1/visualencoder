@@ -3,9 +3,12 @@ import math
 import unittest
 
 import numpy as np
+import torch
 
 from city_commands import Intent, Landmarks, Scan, parse_move, parse_plan
 from gemma_goal import iou, project_boxes, start_camera
+from sim_rl.vision_landmarks import VisionLandmarks
+from waypoint_landmark_eval import actor_command
 
 CAMERA = {"vertical_fov_rad": 5 * math.pi / 12, "aspect": 4 / 3, "uptilt_rad": math.pi / 12,
           "offset_body_m": [0.0, 0.05, -0.1], "near_m": 0.05}
@@ -77,6 +80,27 @@ class GroundingGeometryTest(unittest.TestCase):
                 self.assertFalse(scan.observe_heading(np.array([-math.sin(yaw), 0, -math.cos(yaw)])))
             yaw = math.radians(361 * direction)
             self.assertTrue(scan.observe_heading(np.array([-math.sin(yaw), 0, -math.cos(yaw)])))
+
+    def test_waypoint_actor_input_replaces_old_hint_and_respects_body_heading(self):
+        sensors = torch.full((1, 20), 0.75)
+        # Positive 90-degree world yaw: body forward is world -X and right is -Z.
+        pose = torch.tensor([[10., 5., 10., 0., math.sqrt(.5), 0., math.sqrt(.5)]])
+        command = actor_command(sensors, pose, torch.tensor([[6., 7., 7.]]), .5, 3)
+        torch.testing.assert_close(command[0, :14], sensors[0, :14])
+        torch.testing.assert_close(command[0, 14:], torch.tensor([3/32, 2/32, -4/32, .5, 1., 3/32]))
+
+    def test_landmark_confirmation_keeps_depth_discontinuities_separate(self):
+        tracker = VisionLandmarks()
+        depth = np.array([5., 5.5, 20., 20.5])
+        points = np.stack((np.zeros(4), np.zeros(4), -depth), axis=-1)
+        for frame in range(3):
+            tracker.observe(frame, depth, np.ones(4), points, (1, 4))
+            if frame < 2:
+                self.assertIsNone(tracker.nearest(np.zeros(3)))
+        near = tracker.nearest(np.zeros(3))
+        far = tracker.nearest(np.array([0, 0, -20]))
+        self.assertLess(np.linalg.norm(near.point - [0, 0, -5]), 1)
+        self.assertLess(np.linalg.norm(far.point - [0, 0, -20]), 1)
 
 
 if __name__ == "__main__":
