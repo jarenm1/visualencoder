@@ -157,7 +157,7 @@ async function poll() {
     $("instruct").hidden = !(state.gemma || state.checkpoint.waypoint);
     const goal = state.goal || {};
     const waypoint = state.checkpoint.waypoint;
-    $("instruction").placeholder = waypoint ? "Move to the car on the right" : "Fly to the red car";
+    $("instruction").placeholder = waypoint ? "Move to a car, look around, or return to an object" : "Fly to the red car";
     const selected = goal.distance_at_selection_m != null;
     $("goal").hidden = waypoint;
     $("catalog").setAttribute("aria-label", waypoint ? "Clear waypoint" : "Back to the episode's own goal");
@@ -188,12 +188,19 @@ async function poll() {
         `predicted patch ${agreement} (patch-in-box check, not object identity)`;
     } else {
       $("perception-detail").textContent = waypoint
-        ? "City context supplies the waypoint; PPO uses predicted obstacle depth."
+        ? `${state.gemma ? "Gemma translates text; " : ""}city memory resolves landmarks; PPO flies numeric waypoints.`
         : "";
     }
+    const cityMemory = state.city_memory;
+    $("landmarks").hidden = !cityMemory;
+    if (cityMemory) {
+      const recent = cityMemory.recent.map(({ object_index, asset }) => `#${object_index} ${asset}`);
+      $("landmarks").textContent = `${cityMemory.seen} landmarks seen` +
+        (recent.length ? ` · recent: ${recent.join(", ")}` : "");
+    }
     const distance = selected ?
-      `distance to box ${state.distance_m.toFixed(1)} m (selected at ${goal.distance_at_selection_m.toFixed(1)} m)` :
-      "No active waypoint";
+      `distance to target ${state.distance_m.toFixed(1)} m (selected at ${goal.distance_at_selection_m.toFixed(1)} m)` :
+      cityMemory?.scan_degrees != null ? `Scanning · ${cityMemory.scan_degrees}° swept` : "No active waypoint";
     $("status").textContent = (state.error ? `${state.error} · ` : "") +
       `${distance} · ${state.speed_mps.toFixed(1)} m/s · alt ${state.altitude_m.toFixed(1)} m` +
       ` · hold ${state.hold >= 1 ? "complete" : `${Math.round(state.hold * 100)}%`}` +

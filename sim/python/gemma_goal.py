@@ -145,8 +145,10 @@ def quantize_linear(module):
 
 
 def ask(model, processor, image, prompt, max_new_tokens=96):
-    """One greedy Gemma answer about an image -> (text, seconds)."""
-    content = [{"type": "image", "image": image}, {"type": "text", "text": prompt}]
+    """One greedy Gemma answer with optional image context -> (text, seconds)."""
+    content = [{"type": "text", "text": prompt}]
+    if image is not None:
+        content.insert(0, {"type": "image", "image": image})
     inputs = processor.apply_chat_template([{"role": "user", "content": content}], tokenize=True, return_dict=True,
                                            return_tensors="pt", add_generation_prompt=True).to("cuda")
     start = time.monotonic()

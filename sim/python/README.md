@@ -280,20 +280,24 @@ Run the contextual move demo with the city-trained waypoint checkpoint:
 
 ```sh
 nix develop path:sim --command .venv/bin/python sim/python/live.py \
-  --checkpoint runs/waypoint-depth-seed2/best.pt --seed 1 --port 8791
+  --checkpoint runs/waypoint-depth-seed2/best.pt --seed 0 --port 8791
 ```
 
-Open `http://127.0.0.1:8791/` and enter **Move to a building**, **Move to a car**, or
-**Move to the car on the right**. The command layer picks the nearest eligible object visible in
-the current camera, optionally on the requested side of the image. Use **vehicle** to include vans
-and trucks. If no object matches, the current waypoint is unchanged.
+Open `http://127.0.0.1:8791/` and send **Move to a car**, **Move to the building on the right**,
+or **Look around**. The command layer prefers a visible match, then a remembered landmark. If
+neither exists it turns in place for one measured revolution (at most 12 simulated seconds),
+looking for a match before handing it to PPO. Left and right are relative to the heading when
+the command was issued. **Return to object #123** uses an ID from the landmark list; replace
+`123` with an observed ID. Memory survives new commands, but not a scene reset or crash.
 
-These commands use the simulator's object labels and city geometry, not learned visual recognition.
-Add `--gemma --gemma-4bit --adapter runs/gemma-tune/lora-sum` for visual descriptions like
-**Move to the blue car**: Gemma proposes a box and the simulator checks it against visible objects
-before sending a waypoint. Either path hands the same numeric command to PPO. The actor uses
-proprioception and predicted obstacle depth, not the target crop, instance ID, or language. Neither path
-searches for unseen targets.
+Add `--gemma --gemma-4bit` for language beyond the built-in commands. Gemma sees text and the
+recent landmark IDs, not a camera frame. It proposes a type, a remembered ID, or a scan—not
+a box, image crop, or coordinates. Do not pass the image-grounding `--adapter` in waypoint mode.
+
+The landmark layer uses simulator camera patch labels and the city map; a city object enters
+memory only after a camera observation. PPO still receives a numeric waypoint, proprioception,
+and predicted obstacle depth. Discovery is an in-place scan, not a search across blocks. Custom
+visual attributes such as color and instructions such as “go down the road” are not supported.
 
 ### Solvability verifier (`train.py verify`, `sim_rl/verifier.py`)
 

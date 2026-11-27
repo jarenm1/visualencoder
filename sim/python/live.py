@@ -1,9 +1,9 @@
 """Live drone: the trained policy flies in real time in free flight; steer it from a browser.
 
-Drag a box around an object in the drone's view, or type a move command with a waypoint
-checkpoint. Simple targets use the city's visible objects and current camera; --gemma enables
-visual descriptions too. Both routes resolve to a city object, then hand its numeric
-location command to the PPO pilot. With an image-goal checkpoint the box becomes a goal crop.
+Waypoint commands use observed city landmarks and can scan for unseen targets. Gemma
+optionally translates language into text-only intents; PPO flies numeric waypoints.
+Dragging a box selects a visible city object directly. Only the separate image-goal
+checkpoint path uses goal crops.
 In free flight the city edge and a 100 m ceiling bound the scene, and crashes restart it.
 
     nix develop path:sim --command .venv/bin/python sim/python/live.py \
@@ -32,9 +32,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sim/python"), str(ROOT / "src")]
 
 from agent import Agent, summarize  # noqa: E402
-from city_commands import mentioned_class, parse_move, select_visible, target_mask  # noqa: E402
+from city_commands import Landmarks, SCAN_SECONDS, Scan, parse_move, parse_plan, planner_prompt  # noqa: E402
 from references import ReferenceLibrary  # noqa: E402
-from gemma_goal import MATCH_IOU, detect, iou, project_boxes, start_camera  # noqa: E402
+from gemma_goal import MATCH_IOU, ask, detect, iou, project_boxes, rotate, start_camera  # noqa: E402
 from sim_rl.cli import (DEFAULT_LIBRARY, TEST_STYLE, build_policy, load_checkpoint,  # noqa: E402
                         validate_checkpoint)
 from sim_rl.curriculum import fixed_lanes  # noqa: E402
@@ -68,6 +68,8 @@ class Pilot:
         saved = load_checkpoint(args.checkpoint)
         meta = saved["metadata"]
         self.waypoint = meta["policy_mode"] == "waypoint"
+        if self.waypoint and args.gemma and args.adapter is not None:
+            raise RuntimeError("Waypoint Gemma uses text intents; omit the image-grounding --adapter.")
         self.checkpoint = {"path": str(args.checkpoint), "steps": meta["steps"], "live_goal_refresh": False,
                            "waypoint": self.waypoint}
         self.device = torch.device("cuda:0")
@@ -82,7 +84,7 @@ class Pilot:
         hi = np.array([layout["objects"][i]["max"] for i in targets], dtype=float)
         self.objects = {"index": np.array(targets), "center": (lo + hi) / 2, "half": (hi - lo) / 2,
                         "class": np.array([layout["objects"][i]["class"] for i in targets]),
-                        "asset": [layout["objects"][i]["asset"] for i in targets]}
+                        "asset": np.array([layout["objects"][i]["asset"] for i in targets])}
         self.object_info = {i: {"asset": layout["objects"][i]["asset"],
                                 "object_index": i} for i in targets}
         district = self.env.metadata["district"]
@@ -117,6 +119,8 @@ class Pilot:
             if self.waypoint:
                 self.grid = (self.env.height // 16, self.env.width // 16)
                 self.rays = patch_rays(*self.grid, self.env.metadata["camera"], self.device)
+                self.landmarks = Landmarks(self.objects)
+                self.scan_action = torch.zeros((1, 4), device=self.device)
             self.policy.eval()
             self.hidden = torch.zeros((1, self.policy.hidden_size), device=self.device)
             self.starts = torch.ones(1, device=self.device)
@@ -137,6 +141,8 @@ class Pilot:
         self.starts.fill_(1)   # fresh recurrent state, memory map and car tracks
         self.agent = None
         if self.waypoint:
+            self.landmarks.seen.clear()
+            self._observe_landmarks()
             self.clear_waypoint()
             self.last_outcome = None
             return
@@ -144,16 +150,18 @@ class Pilot:
         self.catalog_goal()
 
     def clear_waypoint(self):
+        self.scan = None
         self.hidden.zero_()
         self.goal_revision += 1
         self.goal_started = time.monotonic()
-        self.goal_info = {"source": "waiting for an instruction", "object_index": None, "box": None,
+        self.goal_info = {"source": "waiting for an instruction", "object_index": None,
                           "revision": self.goal_revision, "distance_at_selection_m": None}
 
     def catalog_goal(self):
         """Goal = the current episode's catalog goal crop (what the drone was asked to find)."""
         if self.waypoint:
             self.clear_waypoint()
+            self.last_outcome = None
             return
         self.env.render_goals(int(self.env.catalog_index[0]))
         crop = crop_goals(self.env.goal_views[:1], self.env.goal_crops[:1])
@@ -180,7 +188,7 @@ class Pilot:
     def _patch_objects(self):
         return self.env.patch_object[0].cpu().numpy().reshape(self.grid)
 
-    def box_goal(self, box, source, target_class=None):
+    def box_goal(self, box, source):
         """Retarget to the city object framed by a normalized image box."""
         diagnostics = self.env.diagnostics.cpu().numpy().astype(float)
         eye, forward, up = start_camera(diagnostics, self.env.metadata)
@@ -188,15 +196,15 @@ class Pilot:
         overlap = iou(np.array(box), project_boxes(eye[0], forward[0], up[0], self.objects["center"],
                                                    self.objects["half"], camera))
         if self.waypoint:
-            visible = np.isin(self.objects["index"], self._patch_objects())
-            if target_class is not None:
-                visible &= target_mask(self.objects, target_class)
-            overlap[~visible] = 0
+            visible = self._observe_landmarks()
+            eligible = np.zeros_like(overlap, dtype=bool)
+            eligible[visible] = True
+            overlap[~eligible] = 0
         best = int(overlap.argmax())
         if overlap[best] < MATCH_IOU:
             raise RuntimeError(f"{source}: box does not match a visible city object (IoU {overlap[best]:.2f})")
         if self.waypoint:
-            self._move_to_object(best, source, box, round(float(overlap[best]), 3))
+            self._move_to_object(best, source)
             return
         same = (int(self.command[0]) == GOAL_COMMAND and self.goal_info.get("source") != "explore"
                 and int(diagnostics[0, 27]) == int(self.objects["index"][best]))
@@ -214,7 +222,8 @@ class Pilot:
                                      device=self.device, dtype=torch.float32)
         self.env.retarget(self.retarget)
 
-    def _move_to_object(self, row, source, box=None, match_iou=None):
+    def _move_to_object(self, row, source):
+        self.scan = None
         self._retarget_object(row)
         self.hidden.zero_()
         self.starts.fill_(1)
@@ -225,26 +234,15 @@ class Pilot:
         d = self.env.diagnostics[0].cpu().numpy()
         distance = float(np.linalg.norm(np.maximum(np.abs(d[:3] - d[3:6]) - d[24:27], 0)))
         self.goal_info = {"source": f"{source}: {self.objects['asset'][row]}",
-                          "object_index": int(self.objects["index"][row]), "box": box,
-                          "revision": self.goal_revision, "match_iou": match_iou,
+                          "object_index": int(self.objects["index"][row]),
+                          "revision": self.goal_revision,
                           "distance_at_selection_m": round(distance, 2)}
 
     def instruct(self, text):
-        """Route simple waypoint commands directly; use Gemma for visual descriptions or planning."""
+        """Route waypoint missions to the city planner, separate from legacy image goals."""
         if self.waypoint:
-            move = parse_move(text)
-            if move is not None:
-                target_class, side = move
-                position = self.env.diagnostics[0, :3].cpu().numpy()
-                row = select_visible(self.objects, self._patch_objects(), position, target_class, side)
-                if row is None:
-                    location = f" on the {side}" if side else ""
-                    raise RuntimeError(f"No visible {target_class}{location}. Waypoint unchanged.")
-                self._move_to_object(row, f'City context: "{text}"')
-                return
-            if self.gemma is None:
-                raise RuntimeError('Try "Move to a building" or "Move to the car on the right." '
-                                   "Start with --gemma for visual descriptions.")
+            self._instruct_waypoint(text)
+            return
         if self.gemma is None:
             raise RuntimeError("start live.py with --gemma to use text instructions")
         if self.spatial is not None:
@@ -254,7 +252,67 @@ class Pilot:
         box, _, latency = detect(model, processor, Image.fromarray(self.camera_frame()), text)
         if box is None:
             raise RuntimeError(f'Gemma could not ground "{text}" ({latency:.1f} s). Goal unchanged.')
-        self.box_goal(box, f'Gemma: "{text}" ({latency:.1f} s)', mentioned_class(text) if self.waypoint else None)
+        self.box_goal(box, f'Gemma: "{text}" ({latency:.1f} s)')
+
+    def _observe_landmarks(self):
+        return self.landmarks.observe(self._patch_objects(), self.steps)
+
+    @staticmethod
+    def _waypoint_heading(diagnostics):
+        return rotate(diagnostics[6:10], np.array([0.0, 0.0, -1.0]))
+
+    def _instruct_waypoint(self, text):
+        visible = self._observe_landmarks()
+        intent = parse_move(text)
+        source = f'"{text}"'
+        if intent is None and self.gemma is not None:
+            model, processor = self.gemma
+            plan, latency = ask(model, processor, None, planner_prompt(text, self.landmarks.recent()), 96)
+            intent = parse_plan(plan, text)
+            source = f'Gemma ({latency:.1f} s): "{text}"'
+        if intent is None:
+            raise RuntimeError('Unsupported command. Try "Move to a building", "Look around", '
+                               'or "Return to object #123" using a remembered ID.')
+        diagnostics = self.env.diagnostics[0].cpu().numpy()
+        position, forward = diagnostics[:3], self._waypoint_heading(diagnostics)
+        if not intent.exploratory:
+            for candidates, context in ((visible, "Visible"), (self.landmarks.seen, "Memory")):
+                row = self.landmarks.select(intent, candidates, position, forward)
+                if row is not None:
+                    self._move_to_object(row, f"{context} · {source}")
+                    return
+            if intent.object_index is not None:
+                raise RuntimeError(f"Object #{intent.object_index} has not been observed. Waypoint unchanged.")
+        self.clear_waypoint()
+        self.last_outcome = None
+        self.scan = Scan(intent, source, position, forward)
+        self.goal_info["source"] = f"Searching · {source}"
+
+    def _tick_scan(self, diagnostics):
+        scan = self.scan
+        complete = scan.observe_heading(self._waypoint_heading(diagnostics))
+        exhausted = scan.steps >= SCAN_SECONDS * self.env.control_hz
+        if self.steps % 5 == 0 or complete or exhausted:
+            visible = self._observe_landmarks()
+            if not scan.intent.exploratory:
+                row = self.landmarks.select(scan.intent, visible, scan.position, scan.forward)
+                if row is not None:
+                    self._move_to_object(row, f"Discovered · {scan.source}")
+                    return None, None, True
+        if complete or exhausted:
+            self.clear_waypoint()
+            outcome = "scan incomplete" if not complete else "scan complete" if scan.intent.exploratory else "not found"
+            return None, outcome, False
+        # The native velocity controller does not yaw on the ground without positive climb.
+        self.scan_action[0, 2] = min(0.30, max(0.0, 1.4 - float(diagnostics[1])))
+        self.scan_action[0, 3] = 0.55 * scan.direction
+        self.env.step(self.scan_action)
+        self.steps += 1
+        scan.steps += 1
+        outcome = None
+        if bool(self.env.done[0]):
+            outcome = "collision" if bool(self.env.collision[0]) else "left the city"
+        return self.scan_action[0].tolist(), outcome, False
 
     def camera_frame(self):
         return (self.env.obs[0].clamp(0, 1) * 255).round().to(torch.uint8).permute(1, 2, 0).cpu().numpy()
@@ -370,7 +428,13 @@ class Pilot:
         diagnostics = self.env.diagnostics[0].cpu().numpy()
         action, outcome = None, None
         active = self.goal_info["object_index"] is not None and self.last_outcome is None
-        if active and not self.paused:
+        if not self.paused and self.scan is not None:
+            action, outcome, retargeted = self._tick_scan(diagnostics)
+            if retargeted:
+                return  # Publish the next camera frame with the new target diagnostics.
+        elif active and not self.paused:
+            if self.steps % 5 == 0:
+                self._observe_landmarks()
             _, tokens = self.features.observe(self.env)
             obstacles = self.policy.waypoint_obstacles(tokens, self.env.proprio, self.rays, self.grid)
             inputs = self.policy.actor_inputs(None, None, None, self.env.proprio, None, obstacles=obstacles)
@@ -390,6 +454,8 @@ class Pilot:
         self.publish(frame, privileged, diagnostics, None, None, outcome, action)
         if outcome in ("collision", "left the city"):
             self.clear_waypoint()
+            self.landmarks.seen.clear()
+            self._observe_landmarks()
 
     def remember(self, cls, tokens):
         """Spatial-memory tick; the map image for the viewer is refreshed every MEMORY_IMAGE_EVERY ticks.
@@ -451,6 +517,10 @@ class Pilot:
                 "goal": {**self.goal_info, "age_s": round(time.monotonic() - self.goal_started, 1)},
                 "checkpoint": self.checkpoint, "last_outcome": self.last_outcome,
                 "gemma": self.gemma is not None, "memory": self.memory_info, "agent": self.agent_info,
+                "city_memory": ({"seen": len(self.landmarks.seen), "recent": self.landmarks.recent(),
+                                 "scan_degrees": None if self.scan is None else round(
+                                     max(0.0, self.scan.swept) * 180 / np.pi)}
+                                if self.waypoint else None),
             }
 
     def run(self):
