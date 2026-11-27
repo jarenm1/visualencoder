@@ -276,20 +276,24 @@ held-out starts and location hints. The latter is a proportional pursuit baselin
 this is not a comparison against an image-goal policy given less information. The GPS-denied
 branch tests missing-command behavior, not autonomous search.
 
-To demo language control with the waypoint checkpoint:
+Run the contextual move demo with the city-trained waypoint checkpoint:
 
 ```sh
 nix develop path:sim --command .venv/bin/python sim/python/live.py \
-  --checkpoint runs/waypoint-depth-seed2/best.pt --gemma --gemma-4bit \
-  --adapter runs/gemma-tune/lora-sum --seed 2 --port 8791
+  --checkpoint runs/waypoint-depth-seed2/best.pt --seed 1 --port 8791
 ```
 
-Open `http://127.0.0.1:8791/` and type **Fly to the blue car on the right.** The scene waits for
-an instruction. Gemma boxes the named object in the current camera frame; the simulator matches
-the box to a city object and supplies its location hint. The trained pilot uses that numeric
-command and predicted depth, never an image of the selected object. A failed grounding leaves the
-pilot idle. This mode approaches visible objects; it does not search for unseen objects or infer
-their 3D location from the camera alone.
+Open `http://127.0.0.1:8791/` and enter **Move to a building**, **Move to a car**, or
+**Move to the car on the right**. The command layer picks the nearest eligible object visible in
+the current camera, optionally on the requested side of the image. Use **vehicle** to include vans
+and trucks. If no object matches, the current waypoint is unchanged.
+
+These commands use the simulator's object labels and city geometry, not learned visual recognition.
+Add `--gemma --gemma-4bit --adapter runs/gemma-tune/lora-sum` for visual descriptions like
+**Move to the blue car**: Gemma proposes a box and the simulator checks it against visible objects
+before sending a waypoint. Either path hands the same numeric command to PPO. The actor uses
+proprioception and predicted obstacle depth, not the target crop, instance ID, or language. Neither path
+searches for unseen targets.
 
 ### Solvability verifier (`train.py verify`, `sim_rl/verifier.py`)
 

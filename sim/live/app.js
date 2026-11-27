@@ -53,7 +53,7 @@ function drawOverlay() {
       ctx.fillText("policy", Math.min(w - 42, (peak % columns) * w / columns),
                    Math.max(12, Math.floor(peak / columns) * h / rows - 4));
     }
-    if (state.target.visible && (!state.checkpoint.waypoint || state.goal.box)) {
+    if (state.target.visible && (!state.checkpoint.waypoint || state.goal.object_index != null)) {
       const [bx0, by0, bx1, by1] = state.target.box;
       ctx.strokeStyle = "rgba(255,255,255,0.9)";
       ctx.lineWidth = 1.5;
@@ -116,7 +116,7 @@ function drawMap() {
   }
   drawMemory(px, pz, s);
   const t = state.target;
-  if (!state.checkpoint.waypoint || state.goal.box) {
+  if (!state.checkpoint.waypoint || state.goal.object_index != null) {
     mapCtx.strokeStyle = "#e6e6e6";
     mapCtx.lineWidth = 1.5;
     mapCtx.strokeRect(px(t.center[0] - t.half[0]), pz(t.center[2] - t.half[2]), 2 * t.half[0] * s, 2 * t.half[2] * s);
@@ -154,9 +154,10 @@ async function poll() {
       if (Math.hypot(bx - ax, bz - az) > 10) trail = [];
     }
     $("pause-icon").setAttribute("d", state.paused ? "M4 2.5v11L13 8z" : "M4 2.5h3v11H4zM9 2.5h3v11H9z");
-    $("instruct").hidden = !state.gemma;
+    $("instruct").hidden = !(state.gemma || state.checkpoint.waypoint);
     const goal = state.goal || {};
     const waypoint = state.checkpoint.waypoint;
+    $("instruction").placeholder = waypoint ? "Move to the car on the right" : "Fly to the red car";
     const selected = goal.distance_at_selection_m != null;
     $("goal").hidden = waypoint;
     $("catalog").setAttribute("aria-label", waypoint ? "Clear waypoint" : "Back to the episode's own goal");
@@ -186,7 +187,9 @@ async function poll() {
       $("perception-detail").textContent = `Policy: P(target in view) ${Math.round(prediction.in_view * 100)}% · ` +
         `predicted patch ${agreement} (patch-in-box check, not object identity)`;
     } else {
-      $("perception-detail").textContent = "Gemma grounds the object; simulator geometry supplies the waypoint.";
+      $("perception-detail").textContent = waypoint
+        ? "City context supplies the waypoint; PPO uses predicted obstacle depth."
+        : "";
     }
     const distance = selected ?
       `distance to box ${state.distance_m.toFixed(1)} m (selected at ${goal.distance_at_selection_m.toFixed(1)} m)` :

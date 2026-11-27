@@ -1,13 +1,10 @@
 """Live drone: the trained policy flies in real time in free flight; steer it from a browser.
 
-Drag a box around any object in the drone's view (the operator tap) or, with --gemma, type an
-instruction that Gemma 4 grounds to a box in the current frame. The box becomes the goal crop and
-the scored target (the city object it frames; boxes framing none are rejected). Free flight: the whole city is open (only its
-edge and a 100 m ceiling end a flight), success is reported without ending the flight and there
-is no timeout; a crash restarts in a fresh held-out episode with its catalog goal.
-
-With a waypoint checkpoint, a grounded box instead selects a simulator object for a numeric
-location command. The PPO actor receives that command and estimated obstacle depth, not a crop.
+Drag a box around an object in the drone's view, or type a move command with a waypoint
+checkpoint. Simple targets use the city's visible objects and current camera; --gemma enables
+visual descriptions too. Both routes resolve to a city object, then hand its numeric
+location command to the PPO pilot. With an image-goal checkpoint the box becomes a goal crop.
+In free flight the city edge and a 100 m ceiling bound the scene, and crashes restart it.
 
     nix develop path:sim --command .venv/bin/python sim/python/live.py \
         --checkpoint runs/drone5-mean-seed0/best.pt [--gemma]
@@ -35,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sim/python"), str(ROOT / "src")]
 
 from agent import Agent, summarize  # noqa: E402
+from city_commands import mentioned_class, parse_move, select_visible, target_mask  # noqa: E402
 from references import ReferenceLibrary  # noqa: E402
 from gemma_goal import MATCH_IOU, detect, iou, project_boxes, start_camera  # noqa: E402
 from sim_rl.cli import (DEFAULT_LIBRARY, TEST_STYLE, build_policy, load_checkpoint,  # noqa: E402
@@ -83,7 +81,7 @@ class Pilot:
         lo = np.array([layout["objects"][i]["min"] for i in targets], dtype=float)
         hi = np.array([layout["objects"][i]["max"] for i in targets], dtype=float)
         self.objects = {"index": np.array(targets), "center": (lo + hi) / 2, "half": (hi - lo) / 2,
-                        "class": [layout["objects"][i]["class"] for i in targets],
+                        "class": np.array([layout["objects"][i]["class"] for i in targets]),
                         "asset": [layout["objects"][i]["asset"] for i in targets]}
         self.object_info = {i: {"asset": layout["objects"][i]["asset"],
                                 "object_index": i} for i in targets}
@@ -149,7 +147,7 @@ class Pilot:
         self.hidden.zero_()
         self.goal_revision += 1
         self.goal_started = time.monotonic()
-        self.goal_info = {"source": "waiting for an instruction", "box": None,
+        self.goal_info = {"source": "waiting for an instruction", "object_index": None, "box": None,
                           "revision": self.goal_revision, "distance_at_selection_m": None}
 
     def catalog_goal(self):
@@ -179,60 +177,84 @@ class Pilot:
             self.goal_info = {"source": source, "box": box, "revision": self.goal_revision,
                               "match_iou": match_iou, "distance_at_selection_m": round(distance, 2)}
 
-    def box_goal(self, box, source):
-        """Crop the current frame at a normalized box and retarget to the city object it frames.
-        A box that frames no city object is rejected: keeping the old target would give the policy
-        GPS to one object and an image of another."""
+    def _patch_objects(self):
+        return self.env.patch_object[0].cpu().numpy().reshape(self.grid)
+
+    def box_goal(self, box, source, target_class=None):
+        """Retarget to the city object framed by a normalized image box."""
         diagnostics = self.env.diagnostics.cpu().numpy().astype(float)
         eye, forward, up = start_camera(diagnostics, self.env.metadata)
         camera = self.env.metadata["camera"]
         overlap = iou(np.array(box), project_boxes(eye[0], forward[0], up[0], self.objects["center"],
                                                    self.objects["half"], camera))
+        if self.waypoint:
+            visible = np.isin(self.objects["index"], self._patch_objects())
+            if target_class is not None:
+                visible &= target_mask(self.objects, target_class)
+            overlap[~visible] = 0
         best = int(overlap.argmax())
         if overlap[best] < MATCH_IOU:
-            raise RuntimeError(f"{source}: box frames no city object (best IoU {overlap[best]:.2f} < {MATCH_IOU})")
+            raise RuntimeError(f"{source}: box does not match a visible city object (IoU {overlap[best]:.2f})")
+        if self.waypoint:
+            self._move_to_object(best, source, box, round(float(overlap[best]), 3))
+            return
         same = (int(self.command[0]) == GOAL_COMMAND and self.goal_info.get("source") != "explore"
                 and int(diagnostics[0, 27]) == int(self.objects["index"][best]))
-        if not self.waypoint:
-            square = square_goal_box(torch.tensor([box], device=self.device))
-            crop = crop_goals(self.env.obs.clone(), square)
-        row = [*self.objects["center"][best], float(self.objects["index"][best]), *self.objects["half"][best],
-               float(self.env.layout_classes.index(self.objects["class"][best]))]
-        self.retarget = torch.tensor([row], device=self.device, dtype=torch.float32)
-        self.env.retarget(self.retarget)
-        if self.waypoint:
-            self.hidden.zero_()
-            self.starts.fill_(1)
-            self.last_outcome = None
-            self.goal_revision += 1
-            self.waypoint_steps = 0
-            self.goal_started = time.monotonic()
-            diagnostics = self.env.diagnostics[0].cpu().numpy()
-            distance = float(np.linalg.norm(np.maximum(np.abs(diagnostics[:3] - diagnostics[3:6])
-                                                       - diagnostics[24:27], 0)))
-            self.goal_info = {"source": f"{source}: {self.objects['asset'][best]}", "box": box,
-                              "revision": self.goal_revision, "match_iou": round(float(overlap[best]), 3),
-                              "distance_at_selection_m": round(distance, 2)}
-            return
+        square = square_goal_box(torch.tensor([box], device=self.device))
+        crop = crop_goals(self.env.obs, square)
+        self._retarget_object(best)
         self.set_goal(crop, f"{source}: {self.objects['asset'][best]}", box=box, match_iou=round(float(overlap[best]), 3),
                       fresh=not same)
 
+    def _retarget_object(self, row):
+        center, half = self.objects["center"][row], self.objects["half"][row]
+        object_index = int(self.objects["index"][row])
+        layout_class = self.env.layout_classes.index(self.objects["class"][row])
+        self.retarget = torch.tensor([[*center, object_index, *half, layout_class]],
+                                     device=self.device, dtype=torch.float32)
+        self.env.retarget(self.retarget)
+
+    def _move_to_object(self, row, source, box=None, match_iou=None):
+        self._retarget_object(row)
+        self.hidden.zero_()
+        self.starts.fill_(1)
+        self.last_outcome = None
+        self.goal_revision += 1
+        self.waypoint_steps = 0
+        self.goal_started = time.monotonic()
+        d = self.env.diagnostics[0].cpu().numpy()
+        distance = float(np.linalg.norm(np.maximum(np.abs(d[:3] - d[3:6]) - d[24:27], 0)))
+        self.goal_info = {"source": f"{source}: {self.objects['asset'][row]}",
+                          "object_index": int(self.objects["index"][row]), "box": box,
+                          "revision": self.goal_revision, "match_iou": match_iou,
+                          "distance_at_selection_m": round(distance, 2)}
+
     def instruct(self, text):
-        """With a spatial-memory policy, the instruction starts the Gemma agent (agent.py), which plans
-        over the memory; otherwise Gemma boxes the instructed object in the current frame once."""
+        """Route simple waypoint commands directly; use Gemma for visual descriptions or planning."""
+        if self.waypoint:
+            move = parse_move(text)
+            if move is not None:
+                target_class, side = move
+                position = self.env.diagnostics[0, :3].cpu().numpy()
+                row = select_visible(self.objects, self._patch_objects(), position, target_class, side)
+                if row is None:
+                    location = f" on the {side}" if side else ""
+                    raise RuntimeError(f"No visible {target_class}{location}. Waypoint unchanged.")
+                self._move_to_object(row, f'City context: "{text}"')
+                return
+            if self.gemma is None:
+                raise RuntimeError('Try "Move to a building" or "Move to the car on the right." '
+                                   "Start with --gemma for visual descriptions.")
         if self.gemma is None:
             raise RuntimeError("start live.py with --gemma to use text instructions")
-        if self.waypoint:
-            self.clear_waypoint()
-            self.last_outcome = None
         if self.spatial is not None:
             self.agent = Agent(text, self.gemma, self.policy.commands > 1)
             return
         model, processor = self.gemma
-        box, answer, latency = detect(model, processor, Image.fromarray(self.camera_frame()), text)
+        box, _, latency = detect(model, processor, Image.fromarray(self.camera_frame()), text)
         if box is None:
-            raise RuntimeError(f"Gemma does not see \"{text}\" in this view ({latency:.1f} s)")
-        self.box_goal(box, f"\"{text}\" ({latency:.1f} s)")
+            raise RuntimeError(f'Gemma could not ground "{text}" ({latency:.1f} s). Goal unchanged.')
+        self.box_goal(box, f'Gemma: "{text}" ({latency:.1f} s)', mentioned_class(text) if self.waypoint else None)
 
     def camera_frame(self):
         return (self.env.obs[0].clamp(0, 1) * 255).round().to(torch.uint8).permute(1, 2, 0).cpu().numpy()
@@ -347,7 +369,7 @@ class Pilot:
         privileged = self.env.privileged[0].cpu().numpy()
         diagnostics = self.env.diagnostics[0].cpu().numpy()
         action, outcome = None, None
-        active = self.goal_info["box"] is not None and self.last_outcome is None
+        active = self.goal_info["object_index"] is not None and self.last_outcome is None
         if active and not self.paused:
             _, tokens = self.features.observe(self.env)
             obstacles = self.policy.waypoint_obstacles(tokens, self.env.proprio, self.rays, self.grid)
@@ -513,7 +535,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError
                 pilot.requests.put(("box", box))
             elif path == "/instruct":
-                text = str(body["instruction"]).strip()
+                instruction = body["instruction"]
+                text = instruction.strip() if isinstance(instruction, str) else ""
                 if not 0 < len(text) <= 300:
                     raise ValueError
                 pilot.requests.put(("instruct", text))
@@ -534,7 +557,7 @@ def main():
     parser.add_argument("--hz", type=float, default=30.0, help="control rate of the live loop (30 = real time)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--appearance", type=float, default=1.0)
-    parser.add_argument("--gemma", action="store_true", help="load Gemma 4 for typed instructions (~10 GB GPU)")
+    parser.add_argument("--gemma", action="store_true", help="load Gemma 4 for visual descriptions or mission planning")
     parser.add_argument("--model", default="google/gemma-4-E4B-it")
     parser.add_argument("--gemma-4bit", action="store_true", help="4-bit NF4 Gemma language model (fits 8 GB)")
     parser.add_argument("--adapter", type=Path, help="grounding LoRA for the agent's boxes (runs/gemma-tune/lora-sum)")

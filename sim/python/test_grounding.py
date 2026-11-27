@@ -4,6 +4,7 @@ import unittest
 
 import numpy as np
 
+from city_commands import parse_move, select_visible
 from gemma_goal import iou, project_boxes, start_camera
 
 CAMERA = {"vertical_fov_rad": 5 * math.pi / 12, "aspect": 4 / 3, "uptilt_rad": math.pi / 12,
@@ -38,6 +39,21 @@ class GroundingGeometryTest(unittest.TestCase):
         self.assertEqual(int(overlap.argmax()), 0)
         self.assertGreater(overlap[0], 0.8)
         self.assertEqual(overlap[2], 0.0)
+
+    def test_move_command_uses_current_camera_side_and_only_visible_objects(self):
+        objects = {"index": np.array([10, 11, 12, 13, 14]),
+                   "class": np.array(["vehicle", "vehicle", "vehicle", "building", "vehicle"]),
+                   "asset": ["cars:taxi", "cars:sedan", "cars:suv", "building-a", "cars:van"],
+                   "center": np.array([[0, 0, 1], [-5, 0, 10], [2, 0, 6], [0, 0, 3], [0, 0, 2]]),
+                   "half": np.full((5, 3), 0.5)}
+        patches = np.array([[11, 11, 13, 14, 12, 12]])
+        position = np.zeros(3)
+        for instruction, row in (("Move to car", 2), ("Move to the car on the left.", 1),
+                                 ("fly to the nearest building", 3), ("go to vehicle", 4)):
+            with self.subTest(instruction=instruction):
+                self.assertEqual(select_visible(objects, patches, position, *parse_move(instruction)), row)
+        self.assertIsNone(select_visible(objects, patches, position, *parse_move("Move to the building on the right")))
+        self.assertIsNone(parse_move("Move to the red car"))
 
 
 if __name__ == "__main__":
