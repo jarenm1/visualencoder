@@ -15,6 +15,41 @@ pub const MIN_CATALOG_SIZE: usize = 4096;
 /// Floats per camera slot: view (16), view-projection (16), eye (4).
 pub const CAMERA_FLOATS: usize = 36;
 pub const FIELD_COUNT: usize = 20;
+
+/// Output field indices into the exported buffer table (`sim_env_buffer`), in ABI order.
+pub const FIELD_RGB: usize = 0;
+pub const FIELD_SENSORS: usize = 1;
+pub const FIELD_REWARD: usize = 2;
+pub const FIELD_DONE: usize = 3;
+pub const FIELD_SUCCESS: usize = 4;
+pub const FIELD_PRIVILEGED: usize = 5;
+pub const FIELD_COLLISION: usize = 6;
+pub const FIELD_EPISODES: usize = 7;
+pub const FIELD_DIAGNOSTICS: usize = 8;
+pub const FIELD_CATALOG_INDEX: usize = 9;
+/// Goal-view render target (same layout as `FIELD_RGB`).
+pub const FIELD_GOAL_VIEWS: usize = 10;
+pub const FIELD_CURRICULUM: usize = 11;
+pub const FIELD_BUCKET: usize = 12;
+pub const FIELD_OOB: usize = 13;
+pub const FIELD_ENDED_HINT: usize = 14;
+pub const FIELD_GOAL_CROPS: usize = 15;
+pub const FIELD_EPISODE_DIAGNOSTICS: usize = 16;
+pub const FIELD_PATCH_DEPTH: usize = 17;
+pub const FIELD_PATCH_OBJECT: usize = 18;
+pub const FIELD_NEXT_CATALOG: usize = 19;
+
+/// Coverage bitmap words per environment (one bit per sampled tile of the coverage grid).
+pub const COVERAGE_WORDS: usize = 512;
+/// Floats per env in the episode-diagnostics output.
+pub const EPISODE_DIAGNOSTIC_DIM: usize = 3;
+/// Slot: observed surface tiles so far this episode (set by coverage; 0 at reset).
+pub const DIAG_OBSERVED_TILES: usize = 0;
+/// Slot: observed tiles at episode end, -1 while running.
+pub const DIAG_OBSERVED_AT_END: usize = 1;
+/// Slot: hold progress at episode end, -1 while running.
+pub const DIAG_HOLD_AT_END: usize = 2;
+
 /// Patch size of the frozen encoders' token grid; per-patch labels use the same grid.
 pub const PATCH: u32 = 16;
 /// Per-patch label samples per side (LABEL_SIDE^2 pixels per patch).

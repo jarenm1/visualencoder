@@ -13,6 +13,8 @@
 mod image;
 mod kernels;
 
+use kernels::THREADS_PER_BLOCK;
+
 use std::{ffi::c_void, sync::Arc};
 
 use cuda_core::{CudaContext, CudaStream, Function, launch_kernel_on_stream};
@@ -36,6 +38,32 @@ pub struct Physics {
     integrate: Function,
     preprocess: Function,
     statistics: Function,
+}
+
+/// Enqueue a one-dimensional launch of `blocks` blocks of [`THREADS_PER_BLOCK`] threads.
+///
+/// # Safety
+/// `arguments` must match the kernel's by-value ABI, and the caller must uphold
+/// the kernel's memory contract for the launch.
+unsafe fn launch_blocks(
+    function: &Function,
+    stream: &CudaStream,
+    blocks: u32,
+    arguments: &mut [*mut c_void],
+) -> Result<(), PhysicsError> {
+    // SAFETY: geometry is the one-dimensional, fixed-width layout every kernel
+    // here expects; the caller upholds argument and memory validity.
+    unsafe {
+        launch_kernel_on_stream(
+            function,
+            (blocks, 1, 1),
+            (THREADS_PER_BLOCK, 1, 1),
+            0,
+            stream,
+            arguments,
+        )?;
+    }
+    Ok(())
 }
 
 impl Physics {
@@ -88,16 +116,7 @@ impl Physics {
         ];
         // SAFETY: argument storage matches the concrete kernel's by-value ABI;
         // geometry owns one disjoint body per thread. Caller ensures lifetimes.
-        unsafe {
-            launch_kernel_on_stream(
-                &self.integrate,
-                (count.div_ceil(256), 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut arguments,
-            )?;
-        }
+        unsafe { launch_blocks(&self.integrate, stream, count.div_ceil(THREADS_PER_BLOCK), &mut arguments)? };
         Ok(())
     }
 
@@ -128,21 +147,12 @@ impl Physics {
             (&raw mut plane).cast::<c_void>(),
         ];
         // SAFETY: shape validates dimensions and the caller ensures storage.
-        unsafe {
-            launch_kernel_on_stream(
-                &self.preprocess,
-                (count.div_ceil(256), 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut arguments,
-            )?;
-        }
+        unsafe { launch_blocks(&self.preprocess, stream, count.div_ceil(THREADS_PER_BLOCK), &mut arguments)? };
         Ok(())
     }
 
     /// Reduce preprocessed images to one GPU-resident result per camera. Each
-    /// 256-thread block scans one image, then reduces in block-local storage.
+    /// block scans one image, then reduces in block-local storage.
     /// No scratch allocation, atomics, or initialization of the output is needed.
     ///
     /// # Safety
@@ -165,17 +175,8 @@ impl Physics {
             (&raw mut statistics).cast::<c_void>(),
             (&raw mut plane).cast::<c_void>(),
         ];
-        // SAFETY: exact reduction block geometry; the caller ensures storage.
-        unsafe {
-            launch_kernel_on_stream(
-                &self.statistics,
-                (shape.cameras(), 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut arguments,
-            )?;
-        }
+        // SAFETY: one block per camera; the caller ensures storage.
+        unsafe { launch_blocks(&self.statistics, stream, shape.cameras(), &mut arguments)? };
         Ok(())
     }
 }

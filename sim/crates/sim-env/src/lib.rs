@@ -1,4 +1,4 @@
-//! GPU-resident city drone visual-goal environment (city-drone-goal-v4, ABI v7).
+//! GPU-resident city drone visual-goal environment (see `task::TASK_NAME` and `task::ABI_VERSION`).
 //! See `sim_env.h` for the ABI. Build with cargo oxide and device-codegen-crate sim_physics,sim_env.
 //!
 //! Targets are placed objects of the imported city (buildings, vehicles, vegetation, props);
@@ -7,6 +7,8 @@
 //! learner can encode the whole catalog once.
 mod ffi;
 mod kernels;
+mod labels;
+mod metadata;
 mod profile;
 mod task;
 
@@ -22,6 +24,8 @@ use sim_state::collision::{BvhNode, Triangle};
 use sim_state::drone as dynamics;
 use sim_state::drone::EpisodeSpec;
 use kernels::{Buffers, Config, EnvState, ImageArgs, LabelArgs, Look, OccupancyArgs};
+use labels::label_grid;
+use metadata::task_metadata;
 use profile::Profiler;
 pub use profile::{RENDER_STATS, STAGES};
 use task::*;
@@ -35,6 +39,13 @@ const DEFAULT_LANES: [f32; CURRICULUM_LANES] = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0,
 /// rendering (reports/sim-lod-sloppy.json). SIM_LOD_PIXELS overrides it for measurement sweeps;
 /// the value in use is always recorded in the metadata.
 const LOD_PIXELS: f32 = 1.0;
+
+/// Threads per block for one-thread-per-item launches (environment, pixel, voxel and coverage kernels).
+const BLOCK_THREADS: u32 = 256;
+/// Threads per block for the per-patch label kernel.
+const LABEL_BLOCK_THREADS: u32 = 128;
+/// Threads per block for the per-camera look table.
+const LOOK_BLOCK_THREADS: u32 = 64;
 
 struct TaskKernels {
     reset: Function,
@@ -69,6 +80,16 @@ impl TaskKernels {
         })
     }
 
+    /// Runs `function` over `items` work units in blocks of `threads` threads (one thread per item).
+    unsafe fn launch_1d(function: &Function, stream: &CudaStream, items: u32, threads: u32,
+        kernel_params: &mut [*mut c_void]) -> Result<()> {
+        unsafe {
+            launch_kernel_on_stream(function, (items.div_ceil(threads), 1, 1), (threads, 1, 1), 0, stream,
+                kernel_params)?;
+        }
+        Ok(())
+    }
+
     /// Per-env kernel; `extra` is the actions pointer (control) or the first catalog index (goal_view).
     unsafe fn launch(&self, function: &Function, stream: &CudaStream,
         mut buffers: Buffers, mut config: Config, extra: Option<*mut c_void>) -> Result<()> {
@@ -78,10 +99,7 @@ impl TaskKernels {
             extra.unwrap_or(std::ptr::null_mut()),
         ];
         let count = if extra.is_some() { 3 } else { 2 };
-        unsafe {
-            launch_kernel_on_stream(function, (config.n.div_ceil(256), 1, 1),
-                (256, 1, 1), 0, stream, &mut args[..count])?;
-        }
+        unsafe { Self::launch_1d(function, stream, config.n, BLOCK_THREADS, &mut args[..count])? };
         Ok(())
     }
 
@@ -90,10 +108,8 @@ impl TaskKernels {
         let cameras = args.pixels / (args.width * args.height);
         let mut pointers = [(&raw mut args).cast::<c_void>()];
         unsafe {
-            launch_kernel_on_stream(&self.camera_look, (cameras.div_ceil(64), 1, 1), (64, 1, 1), 0, stream,
-                &mut pointers)?;
-            launch_kernel_on_stream(&self.appearance, (args.pixels.div_ceil(256), 1, 1), (256, 1, 1), 0, stream,
-                &mut pointers)?;
+            Self::launch_1d(&self.camera_look, stream, cameras, LOOK_BLOCK_THREADS, &mut pointers)?;
+            Self::launch_1d(&self.appearance, stream, args.pixels, BLOCK_THREADS, &mut pointers)?;
         }
         Ok(())
     }
@@ -105,10 +121,7 @@ impl TaskKernels {
             (&raw mut config).cast::<c_void>(),
             (&raw mut image).cast::<c_void>(),
         ];
-        unsafe {
-            launch_kernel_on_stream(&self.coverage, (config.n.div_ceil(256), 1, 1),
-                (256, 1, 1), 0, stream, &mut args)?;
-        }
+        unsafe { Self::launch_1d(&self.coverage, stream, config.n, BLOCK_THREADS, &mut args)? };
         Ok(())
     }
 
@@ -119,7 +132,7 @@ impl TaskKernels {
             (&raw mut config).cast::<c_void>(),
             (&raw mut grid).cast::<c_void>(),
         ];
-        unsafe { launch_kernel_on_stream(&self.occupancy, (voxels.div_ceil(256), 1, 1), (256, 1, 1), 0, stream, &mut args)? };
+        unsafe { Self::launch_1d(&self.occupancy, stream, voxels, BLOCK_THREADS, &mut args)? };
         Ok(())
     }
 
@@ -131,10 +144,7 @@ impl TaskKernels {
             (&raw mut image).cast::<c_void>(),
             (&raw mut labels).cast::<c_void>(),
         ];
-        unsafe {
-            launch_kernel_on_stream(&self.patch_labels, ((config.n * patches).div_ceil(128), 1, 1),
-                (128, 1, 1), 0, stream, &mut args)?;
-        }
+        unsafe { Self::launch_1d(&self.patch_labels, stream, config.n * patches, LABEL_BLOCK_THREADS, &mut args)? };
         Ok(())
     }
 }
@@ -177,6 +187,24 @@ pub struct Env {
     gpu: Arc<Gpu>,
 }
 
+/// Rejects configurations the kernels and the renderer cannot represent.
+fn validate_options(n: u32, width: u32, height: u32, style: u32, control_mode: u32,
+    catalog_size: usize) -> Result<()> {
+    ensure!(n > 0, "environment count must be positive");
+    ensure!((MIN_CATALOG_SIZE..=CATALOG_SIZE).contains(&catalog_size),
+        "catalog size must be in {MIN_CATALOG_SIZE}..={CATALOG_SIZE}, got {catalog_size}");
+    ensure!(style <= 2, "style must be 0 (training), 1 (validation), or 2 (final test)");
+    ensure!(control_mode == CONTROL_VELOCITY || control_mode == CONTROL_RATES,
+        "control_mode must be 0 (velocity) or 1 (rates), got {control_mode}");
+    ensure!(u64::from(width) * 3 == u64::from(height) * 4,
+        "image must be 4:3 (width * 3 == height * 4), got {width}x{height}");
+    ensure!(width > 0 && u64::from(width) * u64::from(height) * u64::from(n) <= u64::from(u32::MAX),
+        "image batch exceeds the u32 pixel index");
+    ensure!(width % PATCH == 0 && height % PATCH == 0,
+        "image dimensions must be multiples of the {PATCH}-pixel label patch, got {width}x{height}");
+    Ok(())
+}
+
 impl Env {
     pub fn new(n: u32, seed: u64, width: u32, height: u32, style: u32, control_mode: u32,
         city_path: &Path) -> Result<Self> {
@@ -192,18 +220,7 @@ impl Env {
     /// training uses smaller per-city catalogues so their goal tables fit together.
     pub fn new_with_options(n: u32, seed: u64, width: u32, height: u32, style: u32, control_mode: u32,
         city_path: &Path, start_distance: [f32; 2], catalog_size: usize) -> Result<Self> {
-        ensure!(n > 0, "environment count must be positive");
-        ensure!((MIN_CATALOG_SIZE..=CATALOG_SIZE).contains(&catalog_size),
-            "catalog size must be in {MIN_CATALOG_SIZE}..={CATALOG_SIZE}, got {catalog_size}");
-        ensure!(style <= 2, "style must be 0 (training), 1 (validation), or 2 (final test)");
-        ensure!(control_mode == CONTROL_VELOCITY || control_mode == CONTROL_RATES,
-            "control_mode must be 0 (velocity) or 1 (rates), got {control_mode}");
-        ensure!(u64::from(width) * 3 == u64::from(height) * 4,
-            "image must be 4:3 (width * 3 == height * 4), got {width}x{height}");
-        ensure!(width > 0 && u64::from(width) * u64::from(height) * u64::from(n) <= u64::from(u32::MAX),
-            "image batch exceeds the u32 pixel index");
-        ensure!(width % PATCH == 0 && height % PATCH == 0,
-            "image dimensions must be multiples of the {PATCH}-pixel label patch, got {width}x{height}");
+        validate_options(n, width, height, style, control_mode, catalog_size)?;
         let city_path = city_path.canonicalize()?;
         let mut city = CityScene::load(&city_path)?;
         ensure!(!city.triangles.is_empty() && !city.nodes.is_empty(), "city collision geometry is empty");
@@ -262,10 +279,10 @@ impl Env {
         }
         let exclusions = DeviceBuffer::from_host(stream, bytemuck::cast_slice(&exclusion_rects))?;
         let lanes = DeviceBuffer::from_host(stream, bytemuck::cast_slice(&DEFAULT_LANES))?;
-        let (boxes, cell_start, cell_objects, label_cells) = label_grid(&city.objects, city.half_extent);
-        let label_boxes = DeviceBuffer::from_host(stream, bytemuck::cast_slice(&boxes))?;
-        let label_cell_start = DeviceBuffer::from_host(stream, bytemuck::cast_slice(&cell_start))?;
-        let label_cell_objects = DeviceBuffer::from_host(stream, bytemuck::cast_slice(&cell_objects))?;
+        let labels = label_grid(&city.objects, city.half_extent);
+        let label_boxes = DeviceBuffer::from_host(stream, bytemuck::cast_slice(&labels.boxes))?;
+        let label_cell_start = DeviceBuffer::from_host(stream, bytemuck::cast_slice(&labels.cell_start))?;
+        let label_cell_objects = DeviceBuffer::from_host(stream, bytemuck::cast_slice(&labels.cell_objects))?;
 
         let count = n as usize;
         let allocate = |bytes: usize| -> Result<DeviceBuffer<u8>> {
@@ -275,7 +292,7 @@ impl Env {
         let states = allocate(count * size_of::<EnvState>())?;
         let keys = allocate(count * 4)?;
         let looks = allocate(count * size_of::<Look>())?;
-        let coverage_seen = allocate(count * 512 * 4)?;
+        let coverage_seen = allocate(count * COVERAGE_WORDS * 4)?;
         let patches = (width / PATCH * (height / PATCH)) as usize;
         let outputs: [DeviceBuffer<u8>; FIELD_COUNT] = [
             allocate(rgb_bytes)?,
@@ -294,7 +311,7 @@ impl Env {
             allocate(count * 4)?,
             allocate(count * 4)?,
             allocate(count * 4 * 4)?,
-            allocate(count * 3 * 4)?,
+            allocate(count * EPISODE_DIAGNOSTIC_DIM * 4)?,
             allocate(count * patches * 4)?,
             allocate(count * patches * 4)?,
             // Writable reset overrides: -1 everywhere until the caller asks for a catalog entry.
@@ -346,7 +363,7 @@ impl Env {
             label_boxes,
             label_cell_start,
             label_cell_objects,
-            label_cells,
+            label_cells: labels.cells,
             outputs,
             config,
             width,
@@ -371,25 +388,25 @@ impl Env {
             triangles: self.triangles.cu_deviceptr() as *const Triangle,
             catalog: self.catalog.cu_deviceptr() as *const EpisodeSpec,
             exclusions: self.exclusions.cu_deviceptr() as *const [f32; 4],
-            weights: self.outputs[11].cu_deviceptr() as *const f32,
+            weights: self.outputs[FIELD_CURRICULUM].cu_deviceptr() as *const f32,
             cameras: self.cameras.device_ptr() as *mut f32,
-            sensors: self.outputs[1].cu_deviceptr() as *mut f32,
-            privileged: self.outputs[5].cu_deviceptr() as *mut f32,
-            diagnostics: self.outputs[8].cu_deviceptr() as *mut f32,
-            rewards: self.outputs[2].cu_deviceptr() as *mut f32,
-            done: self.outputs[3].cu_deviceptr() as *mut f32,
-            success: self.outputs[4].cu_deviceptr() as *mut f32,
-            collision: self.outputs[6].cu_deviceptr() as *mut f32,
-            oob: self.outputs[13].cu_deviceptr() as *mut f32,
-            bucket: self.outputs[12].cu_deviceptr() as *mut f32,
-            episodes: self.outputs[7].cu_deviceptr() as *mut u64,
-            catalog_index: self.outputs[9].cu_deviceptr() as *mut i32,
-            ended_hint: self.outputs[14].cu_deviceptr() as *mut f32,
-            crops: self.outputs[15].cu_deviceptr() as *mut f32,
-            next_catalog: self.outputs[19].cu_deviceptr() as *mut i32,
+            sensors: self.outputs[FIELD_SENSORS].cu_deviceptr() as *mut f32,
+            privileged: self.outputs[FIELD_PRIVILEGED].cu_deviceptr() as *mut f32,
+            diagnostics: self.outputs[FIELD_DIAGNOSTICS].cu_deviceptr() as *mut f32,
+            rewards: self.outputs[FIELD_REWARD].cu_deviceptr() as *mut f32,
+            done: self.outputs[FIELD_DONE].cu_deviceptr() as *mut f32,
+            success: self.outputs[FIELD_SUCCESS].cu_deviceptr() as *mut f32,
+            collision: self.outputs[FIELD_COLLISION].cu_deviceptr() as *mut f32,
+            oob: self.outputs[FIELD_OOB].cu_deviceptr() as *mut f32,
+            bucket: self.outputs[FIELD_BUCKET].cu_deviceptr() as *mut f32,
+            episodes: self.outputs[FIELD_EPISODES].cu_deviceptr() as *mut u64,
+            catalog_index: self.outputs[FIELD_CATALOG_INDEX].cu_deviceptr() as *mut i32,
+            ended_hint: self.outputs[FIELD_ENDED_HINT].cu_deviceptr() as *mut f32,
+            crops: self.outputs[FIELD_GOAL_CROPS].cu_deviceptr() as *mut f32,
+            next_catalog: self.outputs[FIELD_NEXT_CATALOG].cu_deviceptr() as *mut i32,
             keys: self.keys.cu_deviceptr() as *mut u32,
             coverage_seen: self.coverage_seen.cu_deviceptr() as *mut u32,
-            episode_diagnostics: self.outputs[16].cu_deviceptr() as *mut f32,
+            episode_diagnostics: self.outputs[FIELD_EPISODE_DIAGNOSTICS].cu_deviceptr() as *mut f32,
         }
     }
 
@@ -410,7 +427,7 @@ impl Env {
         self.cycle("city reset ownership", |kernels, stream, buffers, config| unsafe {
             kernels.launch(&kernels.reset, stream, buffers, config, None)
         })?;
-        self.render_into(0, true, None)
+        self.render_into(FIELD_RGB, true, None)
     }
 
     /// Steps all environments with `actions` (n * 4 float32 on stream()).
@@ -444,7 +461,7 @@ impl Env {
             kernels.launch(&kernels.observe, stream, buffers, config, None)?;
             mark(profiler, 3, stream)
         })?;
-        self.render_into(0, true, profiler)
+        self.render_into(FIELD_RGB, true, profiler)
     }
 
     /// Turns the step profiler on (a fresh measurement window) or off. While on, each step
@@ -499,11 +516,11 @@ impl Env {
         self.cycle("city goal views", |kernels, stream, buffers, config| unsafe {
             kernels.launch(&kernels.goal_view, stream, buffers, config, Some((&raw mut first).cast()))
         })?;
-        self.render_into(10, false, None)?;
+        self.render_into(FIELD_GOAL_VIEWS, false, None)?;
         self.cycle("city observation restore", |kernels, stream, buffers, config| unsafe {
             kernels.launch(&kernels.observe, stream, buffers, config, None)
         })?;
-        self.render_into(0, false, None)
+        self.render_into(FIELD_RGB, false, None)
     }
 
     /// Replaces current-episode targets: `targets` is a device pointer to n x 8 float32 rows
@@ -518,7 +535,7 @@ impl Env {
         self.cycle("city retarget", |kernels, stream, buffers, config| unsafe {
             kernels.launch(&kernels.retarget, stream, buffers, config, Some((&raw mut targets).cast()))
         })?;
-        self.render_into(0, true, None)
+        self.render_into(FIELD_RGB, true, None)
     }
 
     /// Enqueues collision occupancy of a voxel grid into `out` (u8 per voxel, x fastest, then y, then
@@ -552,13 +569,13 @@ impl Env {
         self.renderer.render_timed(&mut encoder, &self.bindings, profiler.and_then(Profiler::queries));
         if let Some(profiler) = profiler { profiler.resolve(&mut encoder); }
         self.frame = self.frame.wrapping_add(1);
-        let observation = field == 0;
+        let observation = field == FIELD_RGB;
         let args = ImageArgs {
             rendered: self.rendered.device_ptr() as *const u32,
             output: self.outputs[field].cu_deviceptr() as *mut f32,
             keys: self.keys.cu_deviceptr() as *const u32,
             materials: self.materials.cu_deviceptr() as *const u32,
-            lanes: self.outputs[11].cu_deviceptr() as *const f32,
+            lanes: self.outputs[FIELD_CURRICULUM].cu_deviceptr() as *const f32,
             bodies: self.state.device_ptr() as *const BodyState,
             width: self.width,
             height: self.height,
@@ -574,8 +591,8 @@ impl Env {
             cell_start: self.label_cell_start.cu_deviceptr() as *const u32,
             cell_objects: self.label_cell_objects.cu_deviceptr() as *const u32,
             cells: self.label_cells,
-            patch_depth: self.outputs[17].cu_deviceptr() as *mut f32,
-            patch_object: self.outputs[18].cu_deviceptr() as *mut i32,
+            patch_depth: self.outputs[FIELD_PATCH_DEPTH].cu_deviceptr() as *mut f32,
+            patch_object: self.outputs[FIELD_PATCH_OBJECT].cu_deviceptr() as *mut i32,
         };
         let patches = (self.width / PATCH) * (self.height / PATCH);
         let buffers = self.buffers();
@@ -622,241 +639,4 @@ impl Drop for Env {
     fn drop(&mut self) {
         let _ = self.gpu.wait_idle();
     }
-}
-
-fn task_metadata(city: &CityScene, catalog: &drone::Catalog, district: &drone::District, city_path: &Path,
-    style: u32, control_mode: u32, lod_pixels: f32) -> Result<CString> {
-    let exclusions: Vec<serde_json::Value> = district.exclusions.iter()
-        .map(|(lo, hi)| serde_json::json!({"min": lo, "max": hi})).collect();
-    const SPLIT_NAMES: [&str; 3] = ["train", "validation", "test"];
-    let (control_mode_name, action_names, action_scales, action_map): (&str, Vec<&str>, Vec<f32>, &str) =
-        if control_mode == CONTROL_RATES {
-            ("rates", vec!["thrust", "roll_rate", "pitch_rate", "yaw_rate"],
-                vec![dynamics::MAX_THRUST * 0.5, dynamics::MAX_RATES[2], dynamics::MAX_RATES[0], dynamics::MAX_RATES[1]],
-                "thrust = (a0 + 1) / 2 * max_thrust_N; omega_cmd_body = [3.5*a2 (x, pitch, +: nose up), 2.0*a3 (y, yaw, +: nose left), -3.5*a1 (z, roll, +: right side down)]")
-        } else {
-            ("velocity", vec!["forward", "right", "up", "yaw_rate"],
-                vec![dynamics::VELOCITY_MAX_HORIZONTAL, dynamics::VELOCITY_MAX_HORIZONTAL, dynamics::VELOCITY_MAX_VERTICAL, dynamics::YAW_RATE_MAX],
-                "heading-frame command: horizontal = 4*(a0 forward + a1 right), |(a0,a1)| clamped to 1; up = 2*a2 m/s; yaw_rate = 1.5*a3 rad/s (+: nose left)")
-        };
-    let mut json = serde_json::json!({
-        "abi_version": ABI_VERSION,
-        "task": TASK_NAME,
-        "city": {
-            "path": city_path.display().to_string(),
-            "fingerprint": city.fingerprint,
-            "half_extent_m": city.half_extent,
-            "classes": city.classes,
-            "objects": city.objects.len(),
-            "materials": city.material_count,
-        },
-        "action": {
-            "dim": ACTION_DIM,
-            "control_mode": control_mode_name,
-            "order": action_names,
-            "scale": action_scales,
-            "range": [-1.0, 1.0],
-            "map": action_map,
-            "nan": "velocity: NaN -> 0; rates: NaN a0 -> -1, other NaN -> 0",
-        },
-        "control_hz": dynamics::CONTROL_HZ,
-        "physics_hz": dynamics::PHYSICS_HZ,
-        "substeps": dynamics::SUBSTEPS,
-        "horizon": dynamics::HORIZON,
-        "dynamics": {
-            "gravity": dynamics::GRAVITY,
-            "mass": dynamics::MASS,
-            "inertia": dynamics::INERTIA,
-            "max_thrust": dynamics::MAX_THRUST,
-            "thrust_tau": dynamics::THRUST_TAU,
-            "rate_tau": dynamics::RATE_TAU,
-            "max_rates": dynamics::MAX_RATES,
-            "max_torque": dynamics::MAX_TORQUE,
-            "drag": dynamics::DRAG,
-            "radius": dynamics::RADIUS,
-            "hover_throttle": 2.0 * dynamics::GRAVITY * dynamics::MASS / dynamics::MAX_THRUST - 1.0,
-            "quaternion_layout": "xyzw, body-to-world",
-        },
-        "camera": {
-            "vertical_fov_rad": dynamics::CAMERA_VFOV_RAD,
-            "aspect": CAMERA_ASPECT,
-            "uptilt_rad": dynamics::CAMERA_UPTILT_RAD,
-            "offset_body_m": dynamics::CAMERA_OFFSET,
-            "near_m": dynamics::CAMERA_NEAR,
-            "far_m": dynamics::CAMERA_FAR,
-        },
-        "success": {
-            "standoff_max_m": dynamics::STANDOFF_MAX, "hold_speed_mps": dynamics::HOLD_SPEED,
-            "hold_steps": dynamics::HOLD_STEPS, "arrival_steps": dynamics::ARRIVAL_STEPS,
-            "timing": "success is the first three-second uninterrupted hold and ends the episode; the 40 s horizon otherwise fails it",
-            "facing": "anchor (target-box point nearest the camera ray) inside the frustum, sight line clear to 2 cm before the box",
-        },
-        "landing": {"max_speed_mps": dynamics::LANDING_SPEED, "max_tilt_rad": dynamics::LANDING_TILT_RAD},
-        "ceiling_m": dynamics::CEILING,
-        "reward": {
-            "terms": "search: 0.02 * new observed surface tiles until the target anchor is first in view (or with a precise hint), then (max(d_prev, 3) - max(d_box, 3)); - 0.01 per step; + 3 once on first being near; + 0.1 per holding step; + 10 success / - 10 failure; near = within 6 m of the box and facing it; holding = near and speed <= 1 m/s",
-            "done": "success || crash || oob || step >= horizon; no bootstrap",
-        },
-        "sensors": {
-            "dim": SENSOR_DIM,
-            "layout": [
-                "0-2 gravity direction in body frame",
-                "3-5 body rates (+noise sd 0.02) / 3.5",
-                "6-8 body velocity (+noise sd 0.1) / 5",
-                "9 height above landable surface (+noise sd 0.03) / 10",
-                "10-13 last applied action",
-                "14-16 hinted target-centre offset in heading frame (x right, y up, z = -forward) / 32; 0 without a hint",
-                "17 remaining horizon fraction", "18 hint available (0/1)", "19 hint's claimed radius / 32 (0 without a hint)",
-            ],
-        },
-        "privileged": {
-            "dim": PRIVILEGED_DIM,
-            "layout": [
-                "0-2 target centre in body frame / 32", "3 box distance / 32", "4-6 world velocity / 5",
-                "7-9 body rates / 3.5", "10-13 quaternion xyzw", "14 anchor visible (0/1)",
-                "15-17 one-hot bucket", "18-19 anchor NDC x,y (0 outside frustum)", "20 anchor in frustum (0/1)",
-                "21-23 target half extents / 32", "24 hold progress (steps / hold_steps)",
-                "25-28 target box projection [x_min, y_min, x_max, y_max] in NDC (y up) when the anchor is visible, else 0",
-            ],
-        },
-        "diagnostics": {
-            "dim": DIAGNOSTIC_DIM,
-            "layout": [
-                "0-2 position", "3-5 target centre", "6-9 quaternion xyzw", "10-12 world velocity",
-                "13 thrust N", "14 target class (layout index)", "15 bucket", "16 catalog index", "17 step",
-                "18 landed", "19 start landed", "20 initial box distance", "21 visible fraction at start",
-                "22 episode (low 24 bits)", "23 hint mode (0 none, 1 precise, 2 coarse, 3 wrong)", "24-26 target half extents",
-                "27 target object (layout index)",
-            ],
-        },
-        "district": {
-            "min": district.min,
-            "max": district.max,
-            "margin_m": DISTRICT_MARGIN,
-            "exclusions": exclusions,
-        },
-        "landable": {
-            "height_m": city.landable.height,
-            "triangles": city.landable.triangles,
-            "non_level": city.landable.non_level,
-        },
-        "catalog": {
-            "size": catalog.episodes.len(),
-            "bucket_ranges": catalog.bucket_ranges,
-            "rules": catalog.rules,
-        },
-        "fields": [
-            {"index": 0, "name": "rgb", "dtype": "float32", "shape": ["n", 3, "H", "W"]},
-            {"index": 1, "name": "sensors", "dtype": "float32", "shape": ["n", SENSOR_DIM]},
-            {"index": 2, "name": "reward", "dtype": "float32", "shape": ["n"]},
-            {"index": 3, "name": "done", "dtype": "float32", "shape": ["n"]},
-            {"index": 4, "name": "success", "dtype": "float32", "shape": ["n"]},
-            {"index": 5, "name": "privileged", "dtype": "float32", "shape": ["n", PRIVILEGED_DIM]},
-            {"index": 6, "name": "collision", "dtype": "float32", "shape": ["n"]},
-            {"index": 7, "name": "episodes", "dtype": "uint64", "shape": ["n"]},
-            {"index": 8, "name": "diagnostics", "dtype": "float32", "shape": ["n", DIAGNOSTIC_DIM]},
-            {"index": 9, "name": "catalog_index", "dtype": "int32", "shape": ["n"]},
-            {"index": 10, "name": "goal_views", "dtype": "float32", "shape": ["n", 3, "H", "W"]},
-            {"index": 11, "name": "curriculum", "dtype": "float32", "shape": [CURRICULUM_LANES]},
-            {"index": 12, "name": "bucket", "dtype": "float32", "shape": ["n"]},
-            {"index": 13, "name": "oob", "dtype": "float32", "shape": ["n"]},
-            {"index": 14, "name": "ended_hint", "dtype": "float32", "shape": ["n"]},
-            {"index": 15, "name": "goal_crops", "dtype": "float32", "shape": ["n", 4]},
-            {"index": 16, "name": "episode_diagnostics", "dtype": "float32", "shape": ["n", 3],
-             "layout": ["current unique observed tiles", "ended episode unique observed tiles",
-                        "ended episode consecutive hold steps"]},
-        ],
-    });
-    // Flat keys consumed by learner/replay checks (inserted after the macro to
-    // stay within json!'s recursion limit).
-    json["style"] = style.into();
-    json["split"] = SPLIT_NAMES[style as usize].into();
-    json["action_dim"] = ACTION_DIM.into();
-    json["control_mode"] = control_mode_name.into();
-    json["action_names"] = action_names.into();
-    json["action_scales"] = action_scales.into();
-    json["catalog_size"] = catalog.episodes.len().into();
-    json["target_classes"] = drone::TARGET_CLASSES.into();
-    if control_mode != CONTROL_RATES {
-        json["velocity_loop"] = serde_json::json!({
-            "p_gain_per_s": dynamics::VELOCITY_GAIN,
-            "drag_feedforward": "a_des = p_gain * (v_cmd - v) + rotate(q, DRAG * R(q)^T v_cmd) / mass (m/s^2); cancels the body-frame linear drag (force = -DRAG * v_body) at the commanded velocity",
-            "drag_n_s_per_m": dynamics::DRAG,
-            "mass_kg": dynamics::MASS,
-        });
-    }
-    json["hints"] = serde_json::json!({
-        "modes": ["none", "precise", "coarse", "wrong"],
-        "sampling": "none with probability lanes[3]; else coarse with lanes[5], wrong with lanes[6], precise otherwise",
-        "precise_radius_m": HINT_PRECISE_RADIUS, "coarse_radius_m": HINT_COARSE_RADIUS,
-        "error": "uniform in the claimed disc (precise, coarse); wrong: HINT_WRONG_ERROR m off while claiming a precise radius",
-        "wrong_error_m": HINT_WRONG_ERROR, "vertical_m": HINT_VERTICAL,
-    });
-    json["appearance"] = serde_json::json!({
-        "strength": "curriculum lane 4 in [0, 1]; 0 = plain render",
-        "key": "catalog index: an episode and its goal view share one appearance",
-        "per_material": "YIQ hue +-0.35 rad, saturation x[0.6, 1.4], value x[0.75, 1.25]",
-        "global": "exposure 2^+-0.6, white balance +-12% per channel, contrast +-20%, gamma 2^+-0.3, noise sd <= 0.03",
-        "sky": "vertical gradient, blue/overcast top, warm horizon", "fog": "1 - exp(-k depth), k <= 0.02 per m, horizon colour",
-        "unchanged": "sun direction and shadows",
-    });
-    if let Some(fields) = json["fields"].as_array_mut() {
-        fields.push(serde_json::json!({"index": 17, "name": "patch_depth", "dtype": "float32", "shape": ["n", "P"],
-            "layout": "training label, never actor input: mean planar depth (m) of the samples on the patch's object (of all hits if it names none), 0 if no geometry"}));
-        fields.push(serde_json::json!({"index": 18, "name": "patch_object", "dtype": "int32", "shape": ["n", "P"],
-            "layout": "training label, never actor input: layout object index hit by most samples, -1 if none"}));
-        fields.push(serde_json::json!({"index": 19, "name": "next_catalog", "dtype": "int32", "shape": ["n"],
-            "layout": "writable: catalog index the environment's next episode starts from (bucket from the catalog), consumed (reset to -1) at that reset; -1 samples as usual"}));
-    }
-    json["render"] = serde_json::json!({
-        "level_of_detail_px": lod_pixels,
-        "level_of_detail": "quadric levels keeping colour seams, then vertex-clustering levels; each camera \
-            draws a chunk's coarsest level whose geometric error projects to at most level_of_detail_px pixels",
-    });
-    json["camera_effects"] = serde_json::json!({
-        "scope": "monocular lens and sensor timing, each a per-episode uniform times appearance strength",
-        "distortion": format!("radial, source r = r (1 + k r^2), r over the half-diagonal, k <= {LENS_DISTORTION}"),
-        "vignette": format!("brightness x (1 - v r^2), v <= {LENS_VIGNETTE}"),
-        "motion_blur": format!("{LENS_BLUR_TAPS} taps over exposure <= {LENS_EXPOSURE:.4} s of first-order image motion from body rates"),
-        "rolling_shutter": format!("row time offset over readout <= {LENS_READOUT:.4} s, same image motion"),
-        "goal_views": "same distortion and vignette, no motion",
-        "labels": "patch labels follow the same distortion and rolling shutter; privileged target NDC and boxes stay undistorted",
-    });
-    json["patch_labels"] = serde_json::json!({
-        "patch_px": PATCH, "samples": LABEL_SIDE * LABEL_SIDE, "min_hits": LABEL_MIN_HITS,
-        "object_margin_m": LABEL_MARGIN,
-        "object": "smallest layout box (grown by the margin) containing the depth hit point",
-    });
-    json["city_fingerprint"] = city.fingerprint.clone().into();
-    json["city_path"] = city_path.display().to_string().into();
-    Ok(CString::new(json.to_string())?)
-}
-
-/// Layout object boxes [centre xyz, class, half xyz, 0] and a CSR x/z grid of LABEL_CELL metres
-/// over the city listing every object whose grown footprint overlaps each cell.
-fn label_grid(objects: &[sim_scene::CityObject], half_extent: f32) -> (Vec<[f32; 8]>, Vec<u32>, Vec<u32>, u32) {
-    let cells = (2.0 * half_extent / LABEL_CELL).ceil() as u32;
-    let cell_of = |x: f32| (((x + half_extent) / LABEL_CELL).floor().max(0.0) as u32).min(cells - 1);
-    let mut lists = vec![Vec::new(); (cells * cells) as usize];
-    let boxes = objects.iter().enumerate().map(|(index, object)| {
-        let (lo, hi) = (object.center - object.half - LABEL_MARGIN, object.center + object.half + LABEL_MARGIN);
-        for z in cell_of(lo.z)..=cell_of(hi.z) {
-            for x in cell_of(lo.x)..=cell_of(hi.x) {
-                lists[(z * cells + x) as usize].push(index as u32);
-            }
-        }
-        [object.center.x, object.center.y, object.center.z, object.class as f32,
-         object.half.x, object.half.y, object.half.z, 0.0]
-    }).collect();
-    let mut start = Vec::with_capacity(lists.len() + 1);
-    let mut flat = Vec::new();
-    for list in &lists {
-        start.push(flat.len() as u32);
-        flat.extend_from_slice(list);
-    }
-    start.push(flat.len() as u32);
-    if flat.is_empty() {
-        flat.push(0);
-    }
-    (boxes, start, flat, cells)
 }
