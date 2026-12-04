@@ -16,11 +16,38 @@ import torch
 import torch.nn.functional as F
 
 from .data import Split
-from .evaluate import SKY, Ridge, dense_targets
 from .models import PATCH, load_encoder
+from .probes import (
+    SKY,
+    TRAIN_PATCHES_PER_IMAGE,
+    FeatureExtractor,
+    Ridge,
+    dense_targets,
+    fit_dense_probes,
+)
 
 # Colours for the semantic classes in layout.json order (sky, ground, road, building, vegetation, vehicle, prop).
-PALETTE = np.array([[135, 190, 235], [110, 160, 70], [120, 120, 120], [200, 80, 60], [30, 150, 40], [60, 80, 220], [230, 200, 40]], np.uint8)
+PALETTE = np.array(
+    [[135, 190, 235], [110, 160, 70], [120, 120, 120], [200, 80, 60], [30, 150, 40], [60, 80, 220], [230, 200, 40]],
+    np.uint8,
+)
+
+__all__ = [
+    "PALETTE",
+    "SKY",
+    "Ridge",
+    "Features",
+    "Encoder",
+    "DenseProbes",
+    "views_of",
+    "pca_rgb",
+    "similarity",
+    "patch_truth",
+    "colour_seg",
+    "colour_depth",
+    "upsample",
+    "grid",
+]
 
 
 @dataclass
@@ -33,25 +60,22 @@ class Encoder:
     """One frozen encoder on the GPU; call .release() before loading a large one next."""
 
     def __init__(self, spec: str, device: str = "cuda", batch_size: int = 32):
-        self.spec, self.device, self.batch_size = spec, torch.device(device), batch_size
+        self.spec = spec
+        self.device = torch.device(device)
+        self.batch_size = batch_size
         self.model = load_encoder(spec).to(self.device).eval()
+        self._extractor = FeatureExtractor(self.model, self.device, batch_size=batch_size)
 
     @torch.no_grad()
     def __call__(self, images: np.ndarray) -> Features:
-        h, w = images.shape[1] // PATCH, images.shape[2] // PATCH
-        cls, patches = [], []
-        for s in range(0, len(images), self.batch_size):
-            x = torch.from_numpy(np.ascontiguousarray(images[s : s + self.batch_size])).permute(0, 3, 1, 2)
-            x = x.to(self.device).float().div_(255)
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=getattr(self.model, "autocast", True)):
-                c, p = self.model(x)
-            cls.append(c.float().cpu())
-            patches.append(p.float().cpu().unflatten(1, (h, w)))
-        return Features(torch.cat(cls), torch.cat(patches))
+        cls, patches = self._extractor.encode_images(images)
+        return Features(cls, patches)
 
     def release(self) -> None:
+        del self._extractor
         del self.model
-        torch.cuda.empty_cache()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
 
 def views_of(split: Split, index: np.ndarray | list[int], views: list[str]) -> np.ndarray:
@@ -92,31 +116,33 @@ class DenseProbes:
     """Linear per-patch depth (log metres) and segmentation probes, fit on one view of `fit_index`
     exactly as in `visenc eval` (ridge, lambda chosen on a validation slice, sky patches skipped for depth)."""
 
-    def __init__(self, enc: Encoder, split: Split, fit_index: np.ndarray, view: str = "canonical", per_image: int = 64, chunk: int = 64):
-        self.n_classes = len(split.meta["classes"])
-        frac, logd = dense_targets(split, fit_index, self.n_classes)
-        rng = np.random.default_rng(0)
-        keep = torch.from_numpy(np.stack([rng.choice(frac.shape[1], per_image, replace=False) for _ in fit_index]))
-        xs = []
-        for s in range(0, len(fit_index), chunk):  # keep only the sampled patches: full features do not fit in RAM at 640x480
-            p = enc(np.stack([split.rgb[view][i] for i in fit_index[s : s + chunk]])).patches.flatten(1, 2)
-            k = keep[s : s + chunk]
-            xs.append(torch.gather(p, 1, k[..., None].expand(-1, -1, p.shape[-1])).reshape(-1, p.shape[-1]))
-        x = torch.cat(xs)
-        f = torch.gather(frac, 1, keep[..., None].expand(-1, -1, self.n_classes)).reshape(-1, self.n_classes)
-        d = torch.gather(logd, 1, keep).reshape(-1, 1)
-        solid = f[:, SKY] < 0.5
-        self.depth = Ridge(x[solid], d[solid], enc.device)
-        self.semantic = Ridge(x, f, enc.device)
+    def __init__(
+        self,
+        enc: Encoder,
+        split: Split,
+        fit_index: np.ndarray,
+        view: str = "canonical",
+        per_image: int = TRAIN_PATCHES_PER_IMAGE,
+        chunk: int = 64,
+    ):
+        self._probes = fit_dense_probes(
+            enc,
+            split,
+            fit_index,
+            view=view,
+            per_image=per_image,
+            chunk=chunk,
+            device=enc.device,
+            sort_positions=False,
+        )
+        self.n_classes = self._probes.n_classes
+        self.depth = self._probes.depth
+        self.semantic = self._probes.semantic
 
     @torch.no_grad()
     def predict(self, patches: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
         """patches [N,h,w,D] -> (depth metres [N,h,w], class ids [N,h,w])."""
-        n, h, w, d = patches.shape
-        flat = patches.reshape(-1, d)
-        depth = self.depth(flat).exp().reshape(n, h, w).cpu().numpy()
-        seg = self.semantic(flat).argmax(-1).reshape(n, h, w).cpu().numpy()
-        return depth, seg
+        return self._probes.predict(patches)
 
 
 def patch_truth(split: Split, index: list[int]) -> tuple[np.ndarray, np.ndarray]:

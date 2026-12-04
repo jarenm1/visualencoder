@@ -29,218 +29,302 @@ import torch.nn.functional as F
 from .city import OBSERVABLE_STATE, STATE_GROUPS, STATE_NAMES
 from .data import ImageFolder, Split
 from .models import PATCH, load_encoder
+from .probes import (
+    LAMBDAS,
+    SKY,
+    TRAIN_PATCHES_PER_IMAGE,
+    DenseProbeSet,
+    FeatureExtractor,
+    Ridge,
+    dense_targets,
+    fit_dense_probes_from_patches,
+    gather_patches,
+    in_region,
+    miou,
+    r2,
+    sample_patch_positions,
+)
 
-LAMBDAS = [10.0**k for k in range(-4, 4)]
-TRAIN_PATCHES_PER_IMAGE = 64
-SKY = 0  # class id of background/sky in layout.json
+# Backwards-compatible alias for callers that imported Features from visenc.evaluate.
+Features = FeatureExtractor
 
-
-class Ridge:
-    """Standardised closed-form ridge; lambda chosen on the last `val_frac` of the fit rows."""
-
-    def __init__(self, x: torch.Tensor, y: torch.Tensor, device: torch.device, val_frac: float = 0.2):
-        x, y = x.to(device, torch.float32), y.to(device, torch.float32)
-        self.mx, self.sx = x.mean(0), x.std(0).clamp_min(1e-6)
-        self.my, self.sy = y.mean(0), y.std(0).clamp_min(1e-6)
-        xs, ys = (x - self.mx) / self.sx, (y - self.my) / self.sy
-        n_val = max(1, int(len(xs) * val_frac))
-        fit_x, fit_y, val_x, val_y = xs[:-n_val], ys[:-n_val], xs[-n_val:], ys[-n_val:]
-        best = min(LAMBDAS, key=lambda lam: ((val_x @ self._solve(fit_x, fit_y, lam) - val_y) ** 2).mean().item())
-        self.lam = best
-        self.w = self._solve(xs, ys, best)
-
-    @staticmethod
-    def _solve(x: torch.Tensor, y: torch.Tensor, lam: float) -> torch.Tensor:
-        xtx = (x.T @ x).double()
-        xtx.diagonal().add_(lam * len(x))
-        return torch.linalg.solve(xtx, (x.T @ y).double()).float()
-
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        x = x.to(self.w.device, torch.float32)
-        return ((x - self.mx) / self.sx) @ self.w * self.sy + self.my
-
-
-def r2(pred: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    y = y.to(pred.device)
-    sst = ((y - y.mean(0)) ** 2).sum(0)
-    return 1 - ((pred - y) ** 2).sum(0) / sst.clamp_min(1e-12)
-
-
-def miou(pred: torch.Tensor, gt: torch.Tensor, n_classes: int) -> float:
-    ious = []
-    for c in range(n_classes):
-        union = ((pred == c) | (gt == c)).sum().item()
-        if (gt == c).any():
-            ious.append(((pred == c) & (gt == c)).sum().item() / union)
-    return float(np.mean(ious))
+__all__ = [
+    "LAMBDAS",
+    "TRAIN_PATCHES_PER_IMAGE",
+    "SKY",
+    "Ridge",
+    "r2",
+    "miou",
+    "in_region",
+    "dense_targets",
+    "Features",
+    "evaluate_encoder",
+    "sample_name",
+    "view_group",
+    "pose_r2",
+    "summary_table",
+    "rescore",
+    "run",
+    "add_args",
+]
 
 
-class Features:
-    """Global features for every sample of each view; patch features for chosen indices only."""
-
-    def __init__(self, encoder, split: Split, device: torch.device, batch_size: int):
-        self.encoder, self.split, self.device, self.batch_size = encoder, split, device, batch_size
-
-    @torch.no_grad()
-    def extract(self, images, indices: np.ndarray, patch_keep: dict[int, np.ndarray | None]):
-        """images: uint8 array-like [N,H,W,3] or Dataset of [1,3,H,W]. patch_keep: index -> patch
-        positions to keep (None = all); indices absent from patch_keep keep no patches."""
-        globals_, patches = [], {}
-        for start in range(0, len(indices), self.batch_size):
-            idx = indices[start : start + self.batch_size]
-            if isinstance(images, np.ndarray):
-                batch = torch.from_numpy(np.stack([images[i] for i in idx])).permute(0, 3, 1, 2)
-            else:
-                batch = torch.cat([images[i] for i in idx])
-            x = batch.to(self.device).float().div_(255)
-            # Precision wrappers (fp16:, int8:) run their own numerics; everything else uses bf16 autocast.
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=getattr(self.encoder, "autocast", True)):
-                cls, tok = self.encoder(x)
-            cls, tok = cls.float(), tok.float()
-            globals_.append(torch.cat([cls, tok.mean(1)], 1).cpu())
-            for row, i in enumerate(idx):
-                if int(i) in patch_keep:
-                    keep = patch_keep[int(i)]
-                    patches[int(i)] = (tok[row] if keep is None else tok[row, keep]).half().cpu()
-        return torch.cat(globals_), patches
+def _split_pose_indices(
+    state: np.ndarray,
+    fit_frac: float,
+    heldout_region: list[float] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    region_mask = in_region(state, heldout_region)
+    n_poses = len(state)
+    n_fit = int(n_poses * fit_frac)
+    order = np.arange(n_poses)
+    fit_indices = order[(order < n_fit) & ~region_mask]
+    test_indices = order[(order >= n_fit) & ~region_mask]
+    region_indices = order[region_mask]
+    return fit_indices, test_indices, region_indices
 
 
-def dense_targets(split: Split, indices: np.ndarray, n_classes: int, chunk: int = 64) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-patch class fractions [n,P,C] and mean log-depth [n,P], patch order row-major.
-    Chunked: a full-resolution one-hot of every image at once does not fit in RAM at 640x480."""
-    fracs, logds = [], []
-    for s in range(0, len(indices), chunk):
-        idx = indices[s : s + chunk]
-        sem = torch.from_numpy(np.stack([split.semantic[i] for i in idx])).long()
-        depth = torch.from_numpy(np.stack([split.depth[i] for i in idx]).astype(np.float32))
-        fracs.append(F.avg_pool2d(F.one_hot(sem, n_classes).permute(0, 3, 1, 2).float(), PATCH).flatten(2).transpose(1, 2))
-        logds.append(F.avg_pool2d(depth.clamp_min(0.1).log()[:, None], PATCH).flatten(1))
-    return torch.cat(fracs), torch.cat(logds)
+def _fit_probes(
+    extractor: FeatureExtractor,
+    split: Split,
+    state: np.ndarray,
+    fit_indices: np.ndarray,
+    fit_view: str,
+    device: torch.device,
+) -> tuple[Ridge, DenseProbeSet, torch.Tensor]:
+    n_classes = len(split.meta["classes"])
+    height, width = split.size
+    n_patches = (height // PATCH) * (width // PATCH)
+    sampled_positions = sample_patch_positions(
+        len(fit_indices),
+        n_patches,
+        TRAIN_PATCHES_PER_IMAGE,
+        seed=0,
+        sort=True,
+    )
+    patch_keep = {int(idx): row for idx, row in zip(fit_indices, sampled_positions)}
+
+    global_fit, patch_fit = extractor.extract(split.rgb[fit_view], fit_indices, patch_keep)
+    state_targets = torch.from_numpy(state[fit_indices])
+    state_probe = Ridge(global_fit, state_targets, device)
+
+    class_fracs, log_depths = dense_targets(split, fit_indices, n_classes)
+    patch_rows = torch.cat([patch_fit[int(idx)] for idx in fit_indices])
+    positions = torch.from_numpy(sampled_positions)
+    selected_fracs = gather_patches(class_fracs, positions).reshape(-1, n_classes)
+    selected_log_depths = gather_patches(log_depths, positions).reshape(-1, 1)
+    dense_probes = fit_dense_probes_from_patches(patch_rows, selected_fracs, selected_log_depths, device)
+    return state_probe, dense_probes, global_fit
 
 
-def in_region(state: np.ndarray, region: list[float] | None) -> np.ndarray:
-    if region is None:
-        return np.zeros(len(state), dtype=bool)
-    x0, z0, x1, z1 = region
-    x, z = state[:, STATE_NAMES.index("pos_x")], state[:, STATE_NAMES.index("pos_z")]
-    return (x >= x0) & (x <= x1) & (z >= z0) & (z <= z1)
+def _score_view(
+    extractor: FeatureExtractor,
+    split: Split,
+    state: np.ndarray,
+    state_probe: Ridge,
+    dense_probes: DenseProbeSet,
+    view: str,
+    indices: np.ndarray,
+    samples: dict[str, np.ndarray] | None,
+    prefix: str = "",
+) -> tuple[dict, tuple[torch.Tensor, torch.Tensor]]:
+    n_classes = dense_probes.n_classes
+    depth_probe = dense_probes.depth
+    semantic_probe = dense_probes.semantic
+
+    global_feats, patch_dict = extractor.extract(
+        split.rgb[view],
+        indices,
+        {int(idx): None for idx in indices},
+    )
+    state_pred = state_probe(global_feats).cpu()
+    state_scores = r2(state_pred, torch.from_numpy(state[indices]))
+
+    class_fracs, log_depths = dense_targets(split, indices, n_classes)
+    patch_tokens = torch.stack([patch_dict[int(idx)] for idx in indices])  # [n,P,D]
+    pred_log_depths = torch.cat([depth_probe(tok) for tok in patch_tokens]).view(len(indices), -1).cpu()
+    valid_depth = class_fracs[..., SKY] < 0.5
+    pred_valid_logd = pred_log_depths[valid_depth]
+    true_valid_logd = log_depths[valid_depth]
+
+    pred_classes = torch.cat([semantic_probe(tok).argmax(-1) for tok in patch_tokens]).view(len(indices), -1).cpu()
+    true_classes = class_fracs.argmax(-1)
+
+    metrics = {
+        "state_r2": state_scores.mean().item(),
+        **{f"state_r2_{group}": state_scores[group_slice].mean().item() for group, group_slice in STATE_GROUPS.items()},
+        "state_r2_per_dim": dict(zip(STATE_NAMES, state_scores.tolist())),
+        "depth_absrel": ((pred_valid_logd.exp() - true_valid_logd.exp()).abs() / true_valid_logd.exp()).mean().item(),
+        "depth_rmse_log": ((pred_valid_logd - true_valid_logd) ** 2).mean().sqrt().item(),
+        "semantic_miou": miou(pred_classes, true_classes, n_classes),
+    }
+
+    if samples is not None:
+        # Per-pose sufficient statistics, so paired bootstraps can recompute every metric.
+        absrel = torch.where(
+            valid_depth,
+            (pred_log_depths.exp() - log_depths.exp()).abs() / log_depths.exp(),
+            0.0,
+        )
+        class_ids = torch.arange(n_classes)
+        pred_one_hot = pred_classes[..., None] == class_ids  # [n,P,C]
+        true_one_hot = true_classes[..., None] == class_ids  # [n,P,C]
+        samples.update({
+            f"{prefix}{view}/state_pred": state_pred.numpy(),
+            f"{prefix}{view}/state_true": state[indices],
+            f"{prefix}{view}/depth_absrel_sum": absrel.sum(1).numpy(),
+            f"{prefix}{view}/depth_count": valid_depth.sum(1).numpy(),
+            f"{prefix}{view}/class_intersection": (pred_one_hot & true_one_hot).sum(1).numpy(),
+            f"{prefix}{view}/class_union": (pred_one_hot | true_one_hot).sum(1).numpy(),
+            f"{prefix}{view}/class_support": true_one_hot.sum(1).numpy(),
+        })
+
+    return metrics, (global_feats, patch_tokens)
+
+
+def _score_pairs(
+    views: list[str],
+    fit_view: str,
+    view_cache: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    global_fit: torch.Tensor,
+    samples: dict[str, np.ndarray] | None,
+) -> dict:
+    """Pair metrics: same pose, other appearance. Centre with the fit-view mean so the shared
+    mean direction does not inflate cosine."""
+    fit_global, fit_tokens = view_cache[fit_view]
+    global_mean = global_fit.mean(0)
+    patch_mean = fit_tokens.float().mean((0, 1))
+    norm_fit_global = F.normalize(fit_global - global_mean, dim=1)
+
+    pairs: dict[str, dict] = {}
+    for view in views:
+        if view == fit_view:
+            continue
+        view_global, view_tokens = view_cache[view]
+        norm_view_global = F.normalize(view_global - global_mean, dim=1)
+        similarity = norm_fit_global @ norm_view_global.T
+        hits = similarity.argmax(1) == torch.arange(len(similarity))
+        patch_cos = F.cosine_similarity(
+            fit_tokens.float() - patch_mean,
+            view_tokens.float() - patch_mean,
+            dim=-1,
+        )
+        pairs[view] = {
+            "retrieval_at_1": hits.float().mean().item(),
+            "global_cosine": similarity.diagonal().mean().item(),
+            "patch_cosine": patch_cos.mean().item(),
+        }
+        if samples is not None:
+            samples[f"pairs/{view}/retrieval_hit"] = hits.cpu().numpy()
+            samples[f"pairs/{view}/patch_cosine"] = patch_cos.mean(1).cpu().numpy()
+    return pairs
+
+
+def _score_real_domain(
+    extractor: FeatureExtractor,
+    real_dir: str | Path,
+    image_size: tuple[int, int],
+    sim_global: torch.Tensor,
+    device: torch.device,
+) -> float:
+    real_images = ImageFolder(Path(real_dir), image_size)
+    count = min(len(real_images), len(sim_global))
+    real_global, _ = extractor.extract(real_images, np.arange(count), {})
+    features = torch.cat([sim_global[:count], real_global])
+    labels = torch.cat([torch.zeros(count), torch.ones(count)])[:, None]
+    perm = torch.from_numpy(np.random.default_rng(1).permutation(2 * count))
+    features, labels = features[perm], labels[perm]
+    classifier = Ridge(features[:count], labels[:count], device)
+    return ((classifier(features[count:]) > 0.5).float().cpu() == labels[count:]).float().mean().item()
+
+
+def _save_samples(
+    samples_dir: str | Path,
+    spec: str,
+    test_indices: np.ndarray,
+    samples: dict[str, np.ndarray],
+) -> None:
+    out_dir = Path(samples_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    samples["test_index"] = test_indices
+    np.savez(out_dir / f"{sample_name(spec)}.npz", **samples)
 
 
 def evaluate_encoder(spec: str, split: Split, args, device: torch.device) -> dict:
     encoder = load_encoder(spec).to(device).eval()
-    feats = Features(encoder, split, device, args.batch_size)
-    n_classes = len(split.meta["classes"])
+    extractor = FeatureExtractor(encoder, device, args.batch_size)
     state = np.asarray(split.state)
-    region = in_region(state, args.heldout_region)
-    n = len(split)
-    n_fit = int(n * args.fit_frac)
-    order = np.arange(n)
-    fit_idx = order[(order < n_fit) & ~region]
-    test_idx = order[(order >= n_fit) & ~region]
-    region_idx = order[region]
-    rng = np.random.default_rng(0)
-    h, w = split.size
-    n_patches = (h // PATCH) * (w // PATCH)
-    fit_keep = {int(i): np.sort(rng.choice(n_patches, TRAIN_PATCHES_PER_IMAGE, replace=False)) for i in fit_idx}
+    fit_indices, test_indices, region_indices = _split_pose_indices(
+        state,
+        args.fit_frac,
+        args.heldout_region,
+    )
 
-    # Fit probes on the fit view.
-    g_fit, p_fit = feats.extract(split.rgb[args.fit_view], fit_idx, fit_keep)
-    y_state = torch.from_numpy(state[fit_idx])
-    state_probe = Ridge(g_fit, y_state, device)
-    frac, logd = dense_targets(split, fit_idx, n_classes)
-    rows = torch.cat([p_fit[int(i)] for i in fit_idx])
-    pos = torch.from_numpy(np.stack([fit_keep[int(i)] for i in fit_idx]))
-    sel = lambda t: torch.gather(t, 1, pos if t.ndim == 2 else pos[..., None].expand(-1, -1, t.shape[-1]))  # noqa: E731
-    # Depth is probed and scored only on patches that are mostly geometry (sky depth is the far plane).
-    solid = sel(frac)[..., SKY] < 0.5
-    depth_probe = Ridge(rows[solid.reshape(-1)], sel(logd)[solid].reshape(-1, 1), device)
-    sem_probe = Ridge(rows, sel(frac).reshape(-1, n_classes), device)
-    del rows, p_fit
+    state_probe, dense_probes, global_fit = _fit_probes(
+        extractor,
+        split,
+        state,
+        fit_indices,
+        args.fit_view,
+        device,
+    )
 
-    samples: dict[str, np.ndarray] = {}
-
-    def score(view: str, idx: np.ndarray, prefix: str = "") -> tuple[dict, tuple[torch.Tensor, torch.Tensor]]:
-        g, p = feats.extract(split.rgb[view], idx, {int(i): None for i in idx})
-        state_pred = state_probe(g).cpu()
-        r = r2(state_pred, torch.from_numpy(state[idx]))
-        frac_t, logd_t = dense_targets(split, idx, n_classes)
-        tok = torch.stack([p[int(i)] for i in idx])  # [n,P,D]
-        pred_logd = torch.cat([depth_probe(t) for t in tok]).view(len(idx), -1).cpu()
-        valid = frac_t[..., SKY] < 0.5
-        pred_d, true_d = pred_logd[valid], logd_t[valid]
-        pred_cls = torch.cat([sem_probe(t).argmax(-1) for t in tok]).view(len(idx), -1).cpu()
-        out = {
-            "state_r2": r.mean().item(),
-            **{f"state_r2_{k}": r[s].mean().item() for k, s in STATE_GROUPS.items()},
-            "state_r2_per_dim": dict(zip(STATE_NAMES, r.tolist())),
-            "depth_absrel": ((pred_d.exp() - true_d.exp()).abs() / true_d.exp()).mean().item(),
-            "depth_rmse_log": ((pred_d - true_d) ** 2).mean().sqrt().item(),
-            "semantic_miou": miou(pred_cls, frac_t.argmax(-1), n_classes),
-        }
-        if args.samples:
-            # Per-pose sufficient statistics, so paired bootstraps can recompute every metric.
-            gt_cls = frac_t.argmax(-1)
-            absrel = torch.where(valid, (pred_logd.exp() - logd_t.exp()).abs() / logd_t.exp(), 0.0)
-            classes = torch.arange(n_classes)
-            pc, gc = pred_cls[..., None] == classes, gt_cls[..., None] == classes   # [n,P,C]
-            samples.update({
-                f"{prefix}{view}/state_pred": state_pred.numpy(), f"{prefix}{view}/state_true": state[idx],
-                f"{prefix}{view}/depth_absrel_sum": absrel.sum(1).numpy(),
-                f"{prefix}{view}/depth_count": valid.sum(1).numpy(),
-                f"{prefix}{view}/class_intersection": (pc & gc).sum(1).numpy(),
-                f"{prefix}{view}/class_union": (pc | gc).sum(1).numpy(),
-                f"{prefix}{view}/class_support": gc.sum(1).numpy(),
-            })
-        return out, (g, tok)
-
-    result: dict = {"spec": spec, "probe_lambda": {"state": state_probe.lam, "depth": depth_probe.lam, "semantic": sem_probe.lam}}
-    result["fit_view"] = args.fit_view
-    result["n"] = {"fit": len(fit_idx), "test": len(test_idx), "region": len(region_idx)}
-    views_out, cache = {}, {}
+    samples: dict[str, np.ndarray] | None = {} if args.samples else None
+    views_out: dict[str, dict] = {}
+    view_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     for view in split.views:
-        views_out[view], cache[view] = score(view, test_idx)
-    result["views"] = views_out
-    if len(region_idx):
-        result["region"] = {view: score(view, region_idx, "region/")[0] for view in split.views}
+        views_out[view], view_cache[view] = _score_view(
+            extractor,
+            split,
+            state,
+            state_probe,
+            dense_probes,
+            view,
+            test_indices,
+            samples,
+        )
 
-    # Pair metrics: same pose, other appearance. Centre with the fit-view mean so the shared
-    # mean direction does not inflate cosine.
-    g_mean, p_mean = g_fit.mean(0), cache[args.fit_view][1].float().mean((0, 1))
-    pairs = {}
-    ga, ta = cache[args.fit_view]
-    for view in split.views:
-        if view == args.fit_view:
-            continue
-        gb, tb = cache[view]
-        qa, qb = F.normalize(ga - g_mean, dim=1), F.normalize(gb - g_mean, dim=1)
-        sim = qa @ qb.T
-        pairs[view] = {
-            "retrieval_at_1": (sim.argmax(1) == torch.arange(len(sim))).float().mean().item(),
-            "global_cosine": sim.diagonal().mean().item(),
-            "patch_cosine": F.cosine_similarity(ta.float() - p_mean, tb.float() - p_mean, dim=-1).mean().item(),
+    result: dict = {
+        "spec": spec,
+        "probe_lambda": {
+            "state": state_probe.lam,
+            "depth": dense_probes.depth.lam,
+            "semantic": dense_probes.semantic.lam,
+        },
+        "fit_view": args.fit_view,
+        "n": {"fit": len(fit_indices), "test": len(test_indices), "region": len(region_indices)},
+        "views": views_out,
+    }
+    if len(region_indices):
+        result["region"] = {
+            view: _score_view(
+                extractor,
+                split,
+                state,
+                state_probe,
+                dense_probes,
+                view,
+                region_indices,
+                samples,
+                prefix="region/",
+            )[0]
+            for view in split.views
         }
-        if args.samples:
-            samples[f"pairs/{view}/retrieval_hit"] = (sim.argmax(1) == torch.arange(len(sim))).cpu().numpy()
-            samples[f"pairs/{view}/patch_cosine"] = F.cosine_similarity(
-                ta.float() - p_mean, tb.float() - p_mean, dim=-1).mean(1).cpu().numpy()
-    result["pairs"] = pairs
+
+    result["pairs"] = _score_pairs(split.views, args.fit_view, view_cache, global_fit, samples)
 
     if args.real:
-        real = ImageFolder(args.real, split.size)
-        k = min(len(real), len(test_idx))
-        g_real, _ = feats.extract(real, np.arange(k), {})
-        g_sim = ga[:k]
-        x = torch.cat([g_sim, g_real])
-        y = torch.cat([torch.zeros(k), torch.ones(k)])[:, None]
-        perm = torch.from_numpy(np.random.default_rng(1).permutation(2 * k))
-        x, y = x[perm], y[perm]
-        half = k
-        clf = Ridge(x[:half], y[:half], device)
-        result["real_domain_accuracy"] = ((clf(x[half:]) > 0.5).float().cpu() == y[half:]).float().mean().item()
-    if args.samples:
-        Path(args.samples).mkdir(parents=True, exist_ok=True)
-        samples["test_index"] = test_idx
-        np.savez(Path(args.samples) / f"{sample_name(spec)}.npz", **samples)
+        result["real_domain_accuracy"] = _score_real_domain(
+            extractor,
+            args.real,
+            split.size,
+            view_cache[args.fit_view][0],
+            device,
+        )
+
+    if samples is not None:
+        _save_samples(args.samples, spec, test_indices, samples)
+
     return result
 
 
@@ -323,8 +407,13 @@ def add_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--encoders", nargs="+", required=True, help="specs: pixels | hf:<id> | random:<id> | run:<dir>")
     p.add_argument("--fit-view", default="canonical")
     p.add_argument("--fit-frac", type=float, default=0.8, help="leading fraction of poses used to fit probes")
-    p.add_argument("--heldout-region", type=float, nargs=4, metavar=("X0", "Z0", "X1", "Z1"),
-                   help="report this world rectangle separately and exclude it from probe fitting")  # fmt: skip
+    p.add_argument(
+        "--heldout-region",
+        type=float,
+        nargs=4,
+        metavar=("X0", "Z0", "X1", "Z1"),
+        help="report this world rectangle separately and exclude it from probe fitting",
+    )
     p.add_argument("--real", help="folder of unlabelled real images for the domain-separability metric")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--out", required=True, help="report directory")
