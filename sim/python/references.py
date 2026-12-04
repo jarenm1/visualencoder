@@ -25,7 +25,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sim/python"), str(ROOT / "src")]
 
-from gemma_goal import object_phrase  # noqa: E402
+from grounding import object_phrase  # noqa: E402
 
 VISIBLE = 0
 
@@ -57,32 +57,6 @@ def build(args):
             index.setdefault(object_phrase(asset), []).append({"file": name, "asset": asset, "entry": int(entries[0])})
     (args.out / "index.json").write_text(json.dumps(index, indent=2) + "\n")
     print(json.dumps({"types": len(index), "out": str(args.out)}))
-
-
-class ReferenceLibrary:
-    """Label -> reference image (float32 [1, 3, H, W] in [0, 1]) by phrase match."""
-
-    def __init__(self, folder, device):
-        self.folder, self.device = Path(folder), device
-        self.index = json.loads((self.folder / "index.json").read_text())
-
-    def match(self, label):
-        """The phrase sharing the most words with ``label`` (exact phrases first), or None."""
-        words = set(re.findall(r"[a-z]+", label.lower()))
-        best, score = None, 0.0
-        for phrase in self.index:
-            terms = set(phrase.split())
-            overlap = len(words & terms) / len(words | terms) if words else 0.0
-            if phrase == label.lower().strip():
-                overlap = 2.0
-            if overlap > score:
-                best, score = phrase, overlap
-        return best
-
-    def image(self, phrase):
-        path = self.folder / self.index[phrase][0]["file"]
-        array = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32) / 255
-        return torch.as_tensor(array, device=self.device).permute(2, 0, 1)[None]
 
 
 def main():

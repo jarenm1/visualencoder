@@ -6,7 +6,7 @@ import unittest
 
 import torch
 
-from live import Pilot
+from live_pilot import Pilot
 
 
 class LiveDiagnosticsTest(unittest.TestCase):
@@ -71,7 +71,7 @@ class LiveDiagnosticsTest(unittest.TestCase):
         pilot.catalog_goal = next_goal
         # A frame encoder is irrelevant here; preserve real publication and transition ordering.
         from unittest.mock import patch
-        with patch('live.jpeg', return_value=b'old camera frame'):
+        with patch('live_pilot.jpeg', return_value=b'old camera frame'):
             pilot.tick()
         self.assertEqual(pilot.frame, b'old camera frame')
         self.assertEqual(pilot.status['goal']['source'], 'old crop')

@@ -22,7 +22,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sim/python"), str(ROOT / "src")]
 
-from gemma_goal import detect, load_gemma  # noqa: E402
+from gemma_model import detect, load_gemma  # noqa: E402
 from sim_rl.checkpoints import load_checkpoint  # noqa: E402
 from sim_rl.features import checkpoint_features  # noqa: E402
 from sim_rl.memory import SpatialMemory, observe as observe_memory  # noqa: E402

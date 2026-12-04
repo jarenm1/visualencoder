@@ -5,10 +5,9 @@ import unittest
 import numpy as np
 import torch
 
-from city_commands import Intent, Landmarks, Scan, parse_move, parse_plan
-from gemma_goal import iou, project_boxes, start_camera
+from city_commands import Intent, Landmarks, Scan, actor_command, parse_move, parse_plan
+from grounding import iou, project_boxes, start_camera
 from sim_rl.vision_landmarks import VisionLandmarks
-from waypoint_landmark_eval import actor_command
 
 CAMERA = {"vertical_fov_rad": 5 * math.pi / 12, "aspect": 4 / 3, "uptilt_rad": math.pi / 12,
           "offset_body_m": [0.0, 0.05, -0.1], "near_m": 0.05}
