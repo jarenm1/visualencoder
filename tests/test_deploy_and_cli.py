@@ -16,7 +16,7 @@ from visenc.city import (
     STATE_NAMES,
     Appearance,
     Pose,
-    _srgb_u8,
+    srgb_u8,
     pose_state,
 )
 from visenc.data import PairedViews, Split, view_appearance, view_names
@@ -248,11 +248,11 @@ class CityTests(unittest.TestCase):
         np.testing.assert_allclose(state, expected, rtol=1e-5, atol=1e-5)
 
     def test_srgb_u8(self) -> None:
-        self.assertEqual(_srgb_u8(0), 0)
-        self.assertEqual(_srgb_u8(255), 255)
-        values = [_srgb_u8(c) for c in range(256)]
+        self.assertEqual(srgb_u8(0), 0)
+        self.assertEqual(srgb_u8(255), 255)
+        values = [srgb_u8(c) for c in range(256)]
         self.assertEqual(values, sorted(values))
-        self.assertGreater(_srgb_u8(128), 128)
+        self.assertGreater(srgb_u8(128), 128)
 
 
 class CLITests(unittest.TestCase):

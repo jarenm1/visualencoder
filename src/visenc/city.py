@@ -217,7 +217,7 @@ def _vec(values) -> object:
     return ffi.new(f"float[{len(values)}]", [float(v) for v in values])
 
 
-def _srgb_u8(c: int) -> int:
+def srgb_u8(c: int) -> int:
     v = c / 255.0
     return round(255 * (12.92 * v if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055))
 
@@ -288,7 +288,7 @@ class CityRenderer:
                 m = model.materials[i].maps[rl.MATERIAL_MAP_ALBEDO]
                 if not presentation and m.texture.id == default_texture:
                     # Untextured glTF materials carry a linear base colour; the shader works in sRGB values.
-                    m.color = rl.Color(_srgb_u8(m.color.r), _srgb_u8(m.color.g), _srgb_u8(m.color.b), m.color.a)
+                    m.color = rl.Color(srgb_u8(m.color.r), srgb_u8(m.color.g), srgb_u8(m.color.b), m.color.a)
             models[class_id] = model
         return models
 
