@@ -1,4 +1,6 @@
 /target/
 /.cuda-oxide/
+/*.ll
+/*.ptx
 /*.ppm
 /*.png
