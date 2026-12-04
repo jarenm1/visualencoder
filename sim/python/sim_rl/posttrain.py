@@ -18,9 +18,8 @@ mining policy got wrong, which is biased against the mining encoder by construct
 from __future__ import annotations
 
 import json
-import math
-import shutil
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -29,14 +28,23 @@ import torch.nn.functional as F
 
 from visenc.distill import cosine_loss
 from visenc.evaluate import sample_name
-from visenc.models import Student, load_encoder, load_lingbot, save_backbone
+from visenc.models import load_encoder
 
 from .artifacts import emit, sha256
 from .checkpoints import load_checkpoint
+from .finetune import (BACKBONE_WEIGHT_DECAY, GRAD_CLIP, HEAD_WEIGHT_DECAY, LOG_EVERY, anchor_batch, image_array,
+                       last_block_modules, log_line, open_student, save_student, warmup_cosine)
 from .model import GOAL_POOL, PatchMatchSaliency, TargetSaliency, goal_tokens, saliency_loss, saliency_targets
 
 GRID = (15, 20)
 TOKEN_CHUNK = 128
+PROBE_WEIGHT_DECAY = 1e-4
+CONFUSION_EVAL_BATCH = 256
+
+# Tally slots: frame counts and correct counts over all observations, then over the mining policy's failures.
+VISIBLE_FRAMES, VISIBLE_ON_TARGET, ABSENT_FRAMES, ABSENT_CORRECT = 0, 1, 2, 3
+FAILED_VISIBLE_FRAMES, FAILED_VISIBLE_ON_TARGET, FAILED_ABSENT_FRAMES, FAILED_ABSENT_CORRECT = 4, 5, 6, 7
+TALLY_SLOTS = 8
 
 
 class Mined:
@@ -79,11 +87,15 @@ def frame_outcomes(logits, privileged):
     return visible, hit, absent_ok
 
 
+def _fraction(hits, total):
+    return hits / total if total else None
+
+
 class Tally:
     """Running counts for the saliency metrics; one host read at the end."""
 
     def __init__(self, device):
-        self.counts = torch.zeros(8, device=device)
+        self.counts = torch.zeros(TALLY_SLOTS, device=device)
 
     @torch.no_grad()
     def add(self, logits, privileged, failed):
@@ -95,11 +107,14 @@ class Tally:
 
     def result(self):
         c = self.counts.tolist()
-        ratio = lambda a, b: a / b if b else None
-        out = {"visible_frames": int(c[0]), "visible_on_target": ratio(c[1], c[0]),
-               "absent_frames": int(c[2]), "absent_correct": ratio(c[3], c[2]),
-               "visible_failed_frames": int(c[4]), "visible_on_target_failed": ratio(c[5], c[4]),
-               "absent_failed_frames": int(c[6]), "absent_correct_failed": ratio(c[7], c[6])}
+        out = {"visible_frames": int(c[VISIBLE_FRAMES]),
+               "visible_on_target": _fraction(c[VISIBLE_ON_TARGET], c[VISIBLE_FRAMES]),
+               "absent_frames": int(c[ABSENT_FRAMES]),
+               "absent_correct": _fraction(c[ABSENT_CORRECT], c[ABSENT_FRAMES]),
+               "visible_failed_frames": int(c[FAILED_VISIBLE_FRAMES]),
+               "visible_on_target_failed": _fraction(c[FAILED_VISIBLE_ON_TARGET], c[FAILED_VISIBLE_FRAMES]),
+               "absent_failed_frames": int(c[FAILED_ABSENT_FRAMES]),
+               "absent_correct_failed": _fraction(c[FAILED_ABSENT_CORRECT], c[FAILED_ABSENT_FRAMES])}
         parts = [out["visible_on_target"], out["absent_correct"]]
         out["score"] = sum(parts) / 2 if None not in parts else None
         return out
@@ -128,18 +143,50 @@ def load_policy_saliency(path, token_dim, goal_dim, allow_task_transfer):
     return saliency, saved["metadata"]
 
 
-def image_array(path, limit=None):
-    array = np.load(path, mmap_mode="r")
-    if array.dtype != np.uint8 or array.ndim != 4 or array.shape[-1] != 3:
-        raise ValueError(f"{path}: expected uint8 [N,H,W,3]")
-    return array if limit is None else array[:limit]
+def check_policy_encoder(policy_meta, base):
+    if Path(policy_meta["encoder"].removeprefix("run:")).resolve() != base.resolve():
+        raise ValueError(f"policy saliency head was trained on {policy_meta['encoder']}, not {base}")
 
 
-def anchor_batch(array, count, generator, device):
-    ids = np.sort(generator.choice(len(array), count, replace=False))
-    images = torch.from_numpy(np.ascontiguousarray(array[ids])).to(device).permute(0, 3, 1, 2).float().div_(255)
-    flip = torch.from_numpy(generator.random(count) < 0.5).to(device)
-    return torch.where(flip[:, None, None, None], images.flip(-1), images)
+def sample_training_ids(failed, correct, batch_size):
+    """Half frames the mining policy got wrong, half it got right, each drawn uniformly from its pool."""
+    half = batch_size // 2
+    return torch.cat((failed[torch.randint(len(failed), (half,))],
+                      correct[torch.randint(len(correct), (batch_size - half,))]))
+
+
+def training_loss(student, saliency, teacher, frames, goals, privileged, anchors, anchor_weight):
+    """Saliency loss on the mined batch plus cosine distillation on the anchors.
+    Returns (total loss, saliency loss, anchor loss, train patch accuracy)."""
+    backbone = student.backbone
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        cls, tokens = encode(backbone, frames)
+        goal = goal_embedding(backbone, goals)
+        with torch.no_grad():
+            t_cls, t_patch = teacher(anchors)
+            t_cls, t_patch = F.normalize(t_cls.float(), dim=-1), F.normalize(t_patch.float(), dim=-1)
+        s_cls, s_patch = student(anchors)
+    _, logits = saliency(goal.float(), cls, tokens)
+    loss_saliency, accuracy = saliency_loss(logits.float(), privileged, *GRID)
+    loss_anchor = cosine_loss(s_cls, t_cls) + cosine_loss(s_patch, t_patch)
+    return loss_saliency + anchor_weight * loss_anchor, loss_saliency, loss_anchor, accuracy
+
+
+def make_optimizer(saliency, backbone_params, args):
+    groups = [{"params": list(saliency.parameters()), "lr": args.head_lr, "weight_decay": HEAD_WEIGHT_DECAY}]
+    if backbone_params:
+        groups.append({"params": backbone_params, "lr": args.lr, "weight_decay": BACKBONE_WEIGHT_DECAY})
+    return torch.optim.AdamW(groups)
+
+
+def validate(student, saliency, validation, device, step):
+    """Held-out metrics with both networks in eval mode; training mode is restored afterwards."""
+    student.eval()
+    saliency.eval()
+    result = evaluate(student.backbone, saliency, validation, device)
+    student.train()
+    saliency.train()
+    return {"step": step, **result}
 
 
 def post_train(args):
@@ -151,23 +198,16 @@ def post_train(args):
     (out / "args.json").write_text(json.dumps(vars(args), indent=2, default=str))
 
     base = args.base
-    student = Student(load_lingbot(base / "student", pretrained=True), 1024)
-    heads = torch.load(base / "heads.pt", map_location="cpu")
-    student.cls_head.load_state_dict(heads["cls_head"])
-    student.patch_head.load_state_dict(heads["patch_head"])
+    student = open_student(base, device)
     backbone = student.backbone
-    blocks = backbone.model.blocks
     # Only the last blocks and the final norm adapt (nothing with --train-blocks 0: head-only ablation);
     # earlier features and the projection heads stay fixed.
-    trainable = list(blocks[len(blocks) - args.train_blocks:]) + [backbone.model.norm] if args.train_blocks else []
-    student.requires_grad_(False)
+    trainable = last_block_modules(backbone, args.train_blocks) if args.train_blocks else []
     for module in trainable:
         module.requires_grad_(True)
-    student = student.to(device)
     saliency, policy_meta = load_policy_saliency(args.policy, backbone.dim, 2 * backbone.dim,
                                                  args.allow_task_transfer)
-    if Path(policy_meta["encoder"].removeprefix("run:")).resolve() != base.resolve():
-        raise ValueError(f"policy saliency head was trained on {policy_meta['encoder']}, not {base}")
+    check_policy_encoder(policy_meta, base)
     saliency = saliency.to(device)
     teacher = load_encoder(args.teacher).to(device).eval().requires_grad_(False)
 
@@ -179,68 +219,34 @@ def post_train(args):
     correct = (train.kind == 0).nonzero().squeeze(-1)
 
     backbone_params = [p for module in trainable for p in module.parameters()]
-    groups = [{"params": list(saliency.parameters()), "lr": args.head_lr, "weight_decay": 1e-4}]
-    if backbone_params:
-        groups.append({"params": backbone_params, "lr": args.lr, "weight_decay": 0.05})
-    optimizer = torch.optim.AdamW(groups)
+    optimizer = make_optimizer(saliency, backbone_params, args)
     base_lrs = [group["lr"] for group in optimizer.param_groups]
 
-    def set_lr(step):
-        warm = min(1.0, (step + 1) / args.warmup)
-        decay = 0.5 * (1 + math.cos(math.pi * step / args.steps))
-        for group, lr in zip(optimizer.param_groups, base_lrs):
-            group["lr"] = lr * warm * (0.1 + 0.9 * decay)
-
-    def validate(step):
-        student.eval()
-        saliency.eval()
-        result = evaluate(backbone, saliency, validation, device)
-        student.train()
-        saliency.train()
-        return {"step": step, **result}
-
     log = (out / "log.jsonl").open("w")
-    first = validate(0)
-    log.write(json.dumps({"validation": first}) + "\n")
-    print(json.dumps({"validation": first}), flush=True)
+    first = validate(student, saliency, validation, device, 0)
+    log_line(log, {"validation": first})
     best = first
     save(student, saliency, out)
     started = time.perf_counter()
-    half = args.batch_size // 2
     for step in range(args.steps):
-        set_lr(step)
-        ids = torch.cat((failed[torch.randint(len(failed), (half,))],
-                         correct[torch.randint(len(correct), (args.batch_size - half,))]))
+        warmup_cosine(optimizer, base_lrs, step, args.warmup, args.steps)
+        ids = sample_training_ids(failed, correct, args.batch_size)
         frames, goals, privileged = train.batch(ids, device)
         anchors = torch.cat((anchor_batch(real, args.real_batch, generator, device),
                              anchor_batch(sim, args.sim_batch, generator, device)))
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            cls, tokens = encode(backbone, frames)
-            goal = goal_embedding(backbone, goals)
-            with torch.no_grad():
-                t_cls, t_patch = teacher(anchors)
-                t_cls, t_patch = F.normalize(t_cls.float(), dim=-1), F.normalize(t_patch.float(), dim=-1)
-            s_cls, s_patch = student(anchors)
-        _, logits = saliency(goal.float(), cls, tokens)
-        loss_saliency, accuracy = saliency_loss(logits.float(), privileged, *GRID)
-        loss_anchor = cosine_loss(s_cls, t_cls) + cosine_loss(s_patch, t_patch)
-        loss = loss_saliency + args.anchor_weight * loss_anchor
+        loss, loss_saliency, loss_anchor, accuracy = training_loss(student, saliency, teacher, frames, goals,
+                                                                   privileged, anchors, args.anchor_weight)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(backbone_params + list(saliency.parameters()), 1.0)
+        torch.nn.utils.clip_grad_norm_(backbone_params + list(saliency.parameters()), GRAD_CLIP)
         optimizer.step()
-        if step % 50 == 0:
-            record = {"step": step, "loss_saliency": loss_saliency.item(), "loss_anchor": loss_anchor.item(),
-                      "train_patch_accuracy": accuracy.item(), "seconds": time.perf_counter() - started,
-                      "peak_mem_gib": torch.cuda.max_memory_allocated() / 2**30}
-            log.write(json.dumps(record) + "\n")
-            log.flush()
-            print(json.dumps(record), flush=True)
+        if step % LOG_EVERY == 0:
+            log_line(log, {"step": step, "loss_saliency": loss_saliency.item(), "loss_anchor": loss_anchor.item(),
+                           "train_patch_accuracy": accuracy.item(), "seconds": time.perf_counter() - started,
+                           "peak_mem_gib": torch.cuda.max_memory_allocated() / 2**30})
         if (step + 1) % args.validate_every == 0 or step + 1 == args.steps:
-            result = validate(step + 1)
-            log.write(json.dumps({"validation": result}) + "\n")
-            log.flush()
-            print(json.dumps({"validation": result}), flush=True)
+            result = validate(student, saliency, validation, device, step + 1)
+            log_line(log, {"validation": result})
             if result["score"] > best["score"]:
                 best = result
                 save(student, saliency, out)
@@ -250,9 +256,7 @@ def post_train(args):
 
 
 def save(student, saliency, out):
-    save_backbone(student.backbone, out / "student")
-    torch.save({"cls_head": student.cls_head.state_dict(), "patch_head": student.patch_head.state_dict()},
-               out / "heads.pt")
+    save_student(student, out)
     torch.save(saliency.state_dict(), out / "saliency.pt")
 
 
@@ -281,6 +285,61 @@ def encode_all(encoder, data, device):
     return cls_all, tokens_all, torch.cat(vectors), torch.cat(matches)
 
 
+@dataclass
+class EncodedFrames:
+    """Frozen-encoder outputs for one mined split; see ``encode_all``."""
+    cls: torch.Tensor
+    tokens: torch.Tensor
+    vectors: torch.Tensor
+    matches: torch.Tensor
+
+
+def fit_saliency_head(head, dim, encoded, goal_index, privileged, args, device):
+    """A fresh saliency head of the given kind trained on the mined training split. The seed and
+    schedule are shared by every encoder, so only the encoder differs."""
+    torch.manual_seed(args.seed)
+    saliency = (TargetSaliency(dim, 2 * dim, *GRID) if head == "global" else PatchMatchSaliency(dim, *GRID)).to(device)
+    optimizer = torch.optim.Adam(saliency.parameters(), lr=args.learning_rate, weight_decay=PROBE_WEIGHT_DECAY)
+    order_generator = torch.Generator(device=device).manual_seed(args.seed)
+    for _ in range(args.epochs):
+        order = torch.randperm(len(goal_index), device=device, generator=order_generator)
+        for begin in range(0, len(goal_index), args.batch_size):
+            ids = order[begin:begin + args.batch_size]
+            goal = encoded.vectors[goal_index[ids]] if head == "global" else encoded.matches[goal_index[ids]]
+            _, logits = saliency(goal, encoded.cls[ids], encoded.tokens[ids])
+            loss, _ = saliency_loss(logits, privileged[ids], *GRID)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+    return saliency
+
+
+def score_head(head, saliency, encoded, test_goal, test, device):
+    """Held-out tally plus per-frame outcome arrays (see ``write_samples``) for one trained head."""
+    tally = Tally(device)
+    frames, peaks, in_view = [], [], []
+    with torch.no_grad():
+        for begin in range(0, len(test), CONFUSION_EVAL_BATCH):
+            ids = torch.arange(begin, min(begin + CONFUSION_EVAL_BATCH, len(test)), device=device)
+            goal = encoded.vectors[test_goal[ids]] if head == "global" else encoded.matches[test_goal[ids]]
+            _, logits = saliency(goal, encoded.cls[ids], encoded.tokens[ids])
+            privileged = test.privileged[ids.cpu()].to(device)
+            tally.add(logits, privileged, test.kind[ids.cpu()].to(device) > 0)
+            frames.append(torch.stack(frame_outcomes(logits, privileged), -1).cpu())
+            peaks.append(logits[:, :-1].argmax(-1).cpu())
+            in_view.append((1 - logits.softmax(-1)[:, -1]).cpu())
+    return tally.result(), frames, peaks, in_view
+
+
+def write_samples(directory, spec, head, frames, peaks, in_view, test):
+    """Per held-out frame: [visible, peak on target, absent correct], the peak patch and P(in view).
+    The goal index is the bootstrap cluster (one goal's frames correlate)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    np.savez(directory / f"{sample_name(spec)}-{head}.npz", outcomes=torch.cat(frames).numpy(),
+             peak=torch.cat(peaks).numpy(), in_view=torch.cat(in_view).numpy(),
+             goal_index=test.goal_index.numpy(), kind=test.kind.numpy())
+
+
 def confusion_probe(args):
     device = torch.device("cuda:0")
     train = Mined(args.mined / "train", limit=args.train_frames)
@@ -289,53 +348,22 @@ def confusion_probe(args):
     results = {}
     for spec in args.encoders:
         encoder = load_encoder(spec).to(device).eval().requires_grad_(False)
-        cls, tokens, vectors, matches = encode_all(encoder, train, device)   # one split resident at a time
-        dim, heads = tokens.shape[-1], {}
+        encoded = EncodedFrames(*encode_all(encoder, train, device))   # one split resident at a time
+        dim = encoded.tokens.shape[-1]
         privileged = train.privileged.to(device)
-        for head in args.heads:
-            torch.manual_seed(args.seed)
-            heads[head] = saliency = (TargetSaliency(dim, 2 * dim, *GRID) if head == "global"
-                                      else PatchMatchSaliency(dim, *GRID)).to(device)
-            optimizer = torch.optim.Adam(saliency.parameters(), lr=args.learning_rate, weight_decay=1e-4)
-            order_generator = torch.Generator(device=device).manual_seed(args.seed)
-            for _ in range(args.epochs):
-                order = torch.randperm(len(train), device=device, generator=order_generator)
-                for begin in range(0, len(train), args.batch_size):
-                    ids = order[begin:begin + args.batch_size]
-                    goal = vectors[train_goal[ids]] if head == "global" else matches[train_goal[ids]]
-                    _, logits = saliency(goal, cls[ids], tokens[ids])
-                    loss, _ = saliency_loss(logits, privileged[ids], *GRID)
-                    optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
-                    optimizer.step()
-            del optimizer
-        del cls, tokens, vectors, matches, privileged
+        heads = {head: fit_saliency_head(head, dim, encoded, train_goal, privileged, args, device)
+                 for head in args.heads}
+        del encoded, privileged
         torch.cuda.empty_cache()
-        cls, tokens, vectors, matches = encode_all(encoder, test, device)
+        encoded = EncodedFrames(*encode_all(encoder, test, device))
         del encoder
         for head, saliency in heads.items():
-            tally = Tally(device)
-            frames, peaks, in_view = [], [], []
-            with torch.no_grad():
-                for begin in range(0, len(test), 256):
-                    ids = torch.arange(begin, min(begin + 256, len(test)), device=device)
-                    goal = vectors[test_goal[ids]] if head == "global" else matches[test_goal[ids]]
-                    _, logits = saliency(goal, cls[ids], tokens[ids])
-                    privileged = test.privileged[ids.cpu()].to(device)
-                    tally.add(logits, privileged, test.kind[ids.cpu()].to(device) > 0)
-                    frames.append(torch.stack(frame_outcomes(logits, privileged), -1).cpu())
-                    peaks.append(logits[:, :-1].argmax(-1).cpu())
-                    in_view.append((1 - logits.softmax(-1)[:, -1]).cpu())
-            results.setdefault(spec, {"dim": int(dim)})[head] = tally.result()
+            result, frames, peaks, in_view = score_head(head, saliency, encoded, test_goal, test, device)
+            results.setdefault(spec, {"dim": int(dim)})[head] = result
             if args.samples is not None:
-                # Per held-out frame: [visible, peak on target, absent correct], the peak patch and
-                # P(in view). The goal index is the bootstrap cluster (one goal's frames correlate).
-                args.samples.mkdir(parents=True, exist_ok=True)
-                np.savez(args.samples / f"{sample_name(spec)}-{head}.npz", outcomes=torch.cat(frames).numpy(),
-                         peak=torch.cat(peaks).numpy(), in_view=torch.cat(in_view).numpy(),
-                         goal_index=test.goal_index.numpy(), kind=test.kind.numpy())
+                write_samples(args.samples, spec, head, frames, peaks, in_view, test)
             print(json.dumps({spec: {head: results[spec][head]}}), flush=True)
-        del cls, tokens, vectors, matches, heads
+        del encoded, heads
         torch.cuda.empty_cache()
     emit({"mined": str(args.mined), "held_out": str(args.held_out), "train_frames": len(train),
           "test_frames": len(test), "epochs": args.epochs, "batch_size": args.batch_size,

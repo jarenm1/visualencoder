@@ -23,6 +23,9 @@ SHARED = ("device", "width", "height", "style", "control_mode", "library", "acti
           "control_hz", "target_classes", "layout_classes", "action_names", "action_scales", "metadata",
           "task_contract")
 
+# City k resets with seed + CITY_SEED_STRIDE * k, keeping every city's seeds distinct.
+CITY_SEED_STRIDE = 7919
+
 
 class CityPool:
     def __init__(self, library, n, seed, width, height, style, control_mode, city_paths, start_distance=None,
@@ -33,7 +36,7 @@ class CityPool:
         self.cities = []
         try:
             for k, path in enumerate(city_paths):
-                self.cities.append(CudaEnv(library, share, seed + 7919 * k, width, height, style, control_mode,
+                self.cities.append(CudaEnv(library, share, seed + CITY_SEED_STRIDE * k, width, height, style, control_mode,
                                            path, start_distance=start_distance, catalog_size=catalog_size))
             first = self.cities[0]
             for city in self.cities[1:]:
@@ -86,7 +89,7 @@ class CityPool:
         self.catalog_index.add_(self.catalog_offset)
 
     def reset(self, seed):
-        self._fan(lambda city, k: city.reset(seed + 7919 * k))
+        self._fan(lambda city, k: city.reset(seed + CITY_SEED_STRIDE * k))
         self._gather()
 
     def step(self, actions):

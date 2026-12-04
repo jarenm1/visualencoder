@@ -19,7 +19,7 @@ from .curriculum import fixed_lanes
 from .features import RefreshedGoals, checkpoint_features, crop_goals, square_goal_box
 from .memory import CHANNELS, EGO, EGO_RADIUS, SpatialMemory, observe as observe_memory
 from .model import GOAL_COMMAND, deterministic_action, saliency_targets
-from .native import DEFAULT_CITY, PRIVILEGED_WIDTH, CudaEnv
+from .native import DEFAULT_CITY, PATCH, PRIVILEGED_WIDTH, CudaEnv
 
 # Diagnostics indices (ABI v6, width 28) recorded per frame, pre-action: pose, target centre and
 # half extents, catalog index, layout class and object, clock, landed.
@@ -42,6 +42,14 @@ GPS_AVAILABLE_INDEX = 23
 PCA_SAMPLE = 65536
 CHUNK = 64                       # frames buffered on the GPU before each copy to host memory
 TORQUE_NOTE = "Goal-facing visualization proxy; the task has no rotor/aerodynamic attitude state."
+
+SPLIT_STYLES = {"train": TRAIN_STYLE, "validation": VALIDATION_STYLE, "test": TEST_STYLE}
+SPLIT_SEEDS = {"train": 0, "validation": VALIDATION_SEED, "test": TEST_SEED}
+SEED_LIMIT = 2**64
+REPLAY_OUTCOMES = ("success", "collision", "out_of_bounds", "timeout")
+FAILURE_KINDS = ("never_visible", "visible_not_detected", "detected_not_reached")
+# Transition columns: the action columns come first (4), then OUTCOME_FIELDS.
+REWARD_COLUMN, DONE_COLUMN, SUCCESS_COLUMN, COLLISION_COLUMN, OUT_OF_BOUNDS_COLUMN = 4, 5, 6, 7, 8
 
 
 @torch.no_grad()
@@ -133,7 +141,7 @@ def capture(args, saved, features, seed, style, no_gps_fraction, appearance, gro
             policy.eval()
             device, horizon = env.device, env.horizon
             h, w = env.height, env.width
-            patch_h, patch_w = h // 16, w // 16
+            patch_h, patch_w = h // PATCH, w // PATCH
             lanes = fixed_lanes(device, no_gps=no_gps_fraction, appearance=appearance)
             env.write_curriculum(lanes)
             goals = features.catalog_goals(env, appearance) if features.visual else None
@@ -195,11 +203,11 @@ def capture(args, saved, features, seed, style, no_gps_fraction, appearance, gro
                 applied = deterministic_action(mean).contiguous()
                 env.step(applied)
                 transitions[t, :, :action_width].copy_(applied)
-                transitions[t, :, 4].copy_(env.reward)
-                transitions[t, :, 5].copy_(env.done)
-                transitions[t, :, 6].copy_(env.success)
-                transitions[t, :, 7].copy_(env.collision)
-                transitions[t, :, 8].copy_(env.out_of_bounds)
+                transitions[t, :, REWARD_COLUMN].copy_(env.reward)
+                transitions[t, :, DONE_COLUMN].copy_(env.done)
+                transitions[t, :, SUCCESS_COLUMN].copy_(env.success)
+                transitions[t, :, COLLISION_COLUMN].copy_(env.collision)
+                transitions[t, :, OUT_OF_BOUNDS_COLUMN].copy_(env.out_of_bounds)
                 ended[t].copy_(env.ended_bucket)
                 starts.copy_(env.done)
                 finished |= env.done.bool()
@@ -210,7 +218,7 @@ def capture(args, saved, features, seed, style, no_gps_fraction, appearance, gro
                         break
             length = t + 1
             states, transitions, ended = states[:length], transitions[:length], ended[:length]
-            done = transitions[:, :, 5]
+            done = transitions[:, :, DONE_COLUMN]
             # Frame t is pre-terminal when no episode ended strictly before it.
             valid = (torch.cumsum(done, 0) - done) == 0
             maps = encoder_maps(projected[:length], valid).cpu() if features.visual else None
@@ -267,7 +275,8 @@ def failure_kind(outcome, diagnosis):
     return "detected_not_reached"
 
 
-def record(args):
+def check_record_args(args):
+    """Validate the replay options and return the resolved renderer binary."""
     if args.num_envs < 1:
         raise ValueError("--num-envs must be positive")
     if not 0.0 <= args.no_gps_fraction <= 1.0:
@@ -279,99 +288,137 @@ def record(args):
         raise RuntimeError("ffmpeg is required; use the sim Nix development shell")
     if args.out.exists():
         raise FileExistsError(f"refusing to overwrite replay: {args.out}")
-    saved = load_checkpoint(args.checkpoint)
-    metadata = saved["metadata"]
-    features = checkpoint_features(metadata, torch.device("cuda:0"))
-    styles = {"train": TRAIN_STYLE, "validation": VALIDATION_STYLE, "test": TEST_STYLE}
-    seeds = {"train": 0, "validation": VALIDATION_SEED, "test": TEST_SEED}
-    seed = seeds[args.split] if args.seed is None else args.seed
-    if not 0 <= seed < 2**64:
+    return renderer
+
+
+def requested_seed(args):
+    seed = SPLIT_SEEDS[args.split] if args.seed is None else args.seed
+    if not 0 <= seed < SEED_LIMIT:
         raise ValueError("seed must fit unsigned 64 bits")
-    grounded = None
-    if args.goal_boxes is not None:
-        grounded = json.loads(args.goal_boxes.read_text())
-        if (args.split, args.num_envs) != (grounded["split"], grounded["num_envs"]):
-            raise ValueError(f"--goal-boxes was grounded on {grounded['num_envs']} {grounded['split']} envs; "
-                             "use the same --split and --num-envs")
-        seed, args.appearance = grounded["seed"], grounded["appearance"]
-    recording = capture(args, saved, features, seed, styles[args.split], args.no_gps_fraction, args.appearance, grounded)
-    torch.cuda.empty_cache()  # Release this exporter's unused memory before the renderer process.
-    if args.target_class is not None and args.target_class not in recording["native"]["target_classes"]:
-        raise ValueError(f"--target-class must be one of {', '.join(recording['native']['target_classes'])}")
-    states, transitions = recording["states"], recording["transitions"]
-    if not np.isfinite(states).all() or not np.isfinite(transitions).all():
-        raise RuntimeError("native recording contains non-finite state or transitions")
-    action_names = recording["native"]["action_names"]
-    transition_fields = action_names + OUTCOME_FIELDS
-    args.out.mkdir(parents=True)
-    environments = []
-    for index in range(args.num_envs):
-        terminal = np.flatnonzero(transitions[:, index, 5])
-        if not len(terminal):
-            raise RuntimeError(f"environment {index} did not terminate within its finite horizon")
-        length = int(terminal[0]) + 1
-        episode = states[:length, index]
-        identity = [COLUMN[name] for name in TARGET_FIELDS]
-        clock = episode[:, COLUMN["clock"]]
-        if not np.all(episode[:, identity] == episode[0, identity]) or not np.array_equal(clock, np.arange(length)):
-            raise RuntimeError(f"environment {index} recording crosses an autoreset boundary")
-        target_class = recording["native"]["layout_classes"][int(episode[0, COLUMN["target_class"]])]
-        if args.target_class is not None and target_class != args.target_class:
-            continue
-        grounding = None
-        if grounded is not None:
-            grounding = next(entry for entry in grounded["boxes"] if entry["env"] == index)
-            if grounding["object"] is None:
-                continue
-        final = transitions[length - 1, index]
-        outcome = ("success" if final[6] else "collision" if final[7]
-                   else "out_of_bounds" if final[8] else "timeout")
-        basename = f"env-{index:03d}"
-        with (args.out / f"{basename}.rgb").open("wb") as stream:
-            for frame in recording["images"][:length, index]:
-                stream.write(memoryview(np.ascontiguousarray(frame)))
-        Image.fromarray(recording["goal_images"][index]).save(args.out / f"{basename}-goal.png")
-        entry = {
-            "id": len(environments), "frame_count": length, "duration_seconds": length / recording["native"]["control_hz"],
-            "outcome": outcome, "bucket": int(recording["ended"][length - 1, index]),
-            "start_landed": bool(recording["start_landed"][index] > 0.5),
-            "gps_available": bool(recording["gps_available"][index] > 0.5),
-            "target_class": target_class, "object": int(episode[0, COLUMN["object"]]),
-            "goal": f"{basename}-goal.png",
-            # Language-grounded goal: Gemma's box and the city object it matched (the scored target).
-            "grounding": None if grounding is None else {
-                key: grounding.get(key) for key in ("box", "object", "object_class", "asset", "iou", "answer")},
-            "video": f"{basename}.mp4", "states": episode.tolist(),
-            "transitions": transitions[:length, index].tolist(),
-        }
-        if recording["maps"] is not None:
-            map_path = args.out / f"{basename}.encoder"
-            np.ascontiguousarray(recording["maps"][:length, index]).tofile(map_path)
-            entry["encoder_map"] = map_path.name
-        if recording["saliency"] is not None:
-            probs = recording["saliency"][:length, index]
-            labels = episode[:, len(STATE_INDEX):]
-            entry["diagnosis"] = diagnose(probs, labels, recording["grid"])
-            entry["diagnosis"]["failure_kind"] = failure_kind(outcome, entry["diagnosis"])
-            # uint8 per frame: patch probabilities conditional on "in view", scaled by the
-            # frame maximum, followed by P(in view).
-            patches = probs[:, :-1] / np.maximum(probs[:, :-1].max(-1, keepdims=True), 1e-12)
-            packed = np.concatenate((patches, 1 - probs[:, -1:]), axis=-1)
-            saliency_path = args.out / f"{basename}.saliency"
-            np.round(np.clip(packed, 0, 1) * 255).astype(np.uint8).tofile(saliency_path)
-            entry["saliency"] = saliency_path.name
-        if recording["memory"] is not None:
-            memory_path = args.out / f"{basename}.memory"
-            np.ascontiguousarray(recording["memory"][:length, index]).tofile(memory_path)
-            entry["memory_map"] = memory_path.name
-        environments.append(entry)
-    if not environments:
-        raise RuntimeError("no recorded episode matches the --target-class filter or has a grounded goal box")
+    return seed
+
+
+def load_grounding(args):
+    """The gemma_goal.py boxes.json, checked against the split and env count it was grounded on."""
+    if args.goal_boxes is None:
+        return None
+    grounded = json.loads(args.goal_boxes.read_text())
+    if (args.split, args.num_envs) != (grounded["split"], grounded["num_envs"]):
+        raise ValueError(f"--goal-boxes was grounded on {grounded['num_envs']} {grounded['split']} envs; "
+                         "use the same --split and --num-envs")
+    return grounded
+
+
+def episode_length(transitions, index):
+    """Frames up to and including the first terminal transition of environment ``index``."""
+    terminal = np.flatnonzero(transitions[:, index, DONE_COLUMN])
+    if not len(terminal):
+        raise RuntimeError(f"environment {index} did not terminate within its finite horizon")
+    return int(terminal[0]) + 1
+
+
+def check_single_episode(episode, index):
+    """One target and a clock counting from 0: the recording crosses no autoreset boundary."""
+    identity = [COLUMN[name] for name in TARGET_FIELDS]
+    if (not np.all(episode[:, identity] == episode[0, identity])
+            or not np.array_equal(episode[:, COLUMN["clock"]], np.arange(len(episode)))):
+        raise RuntimeError(f"environment {index} recording crosses an autoreset boundary")
+
+
+def episode_outcome(final):
+    """Outcome of an episode from its terminal transition row."""
+    if final[SUCCESS_COLUMN]:
+        return "success"
+    if final[COLLISION_COLUMN]:
+        return "collision"
+    if final[OUT_OF_BOUNDS_COLUMN]:
+        return "out_of_bounds"
+    return "timeout"
+
+
+def saliency_bytes(probs):
+    """uint8 per frame: patch probabilities conditional on "in view", scaled by the frame maximum,
+    followed by P(in view)."""
+    patches = probs[:, :-1] / np.maximum(probs[:, :-1].max(-1, keepdims=True), 1e-12)
+    packed = np.concatenate((patches, 1 - probs[:, -1:]), axis=-1)
+    return np.round(np.clip(packed, 0, 1) * 255).astype(np.uint8)
+
+
+def write_frames(out, basename, recording, index, length):
+    with (out / f"{basename}.rgb").open("wb") as stream:
+        for frame in recording["images"][:length, index]:
+            stream.write(memoryview(np.ascontiguousarray(frame)))
+    Image.fromarray(recording["goal_images"][index]).save(out / f"{basename}-goal.png")
+
+
+def attach_encoder_map(entry, out, basename, recording, index, length):
+    map_path = out / f"{basename}.encoder"
+    np.ascontiguousarray(recording["maps"][:length, index]).tofile(map_path)
+    entry["encoder_map"] = map_path.name
+
+
+def attach_saliency(entry, out, basename, episode, probs, outcome, grid):
+    diagnosis = diagnose(probs, episode[:, len(STATE_INDEX):], grid)
+    diagnosis["failure_kind"] = failure_kind(outcome, diagnosis)
+    entry["diagnosis"] = diagnosis
+    saliency_path = out / f"{basename}.saliency"
+    saliency_bytes(probs).tofile(saliency_path)
+    entry["saliency"] = saliency_path.name
+
+
+def attach_memory_map(entry, out, basename, recording, index, length):
+    memory_path = out / f"{basename}.memory"
+    np.ascontiguousarray(recording["memory"][:length, index]).tofile(memory_path)
+    entry["memory_map"] = memory_path.name
+
+
+def record_environment(args, recording, states, transitions, index, grounded, environment_id):
+    """Write one environment's files and return its manifest entry, or None when filtered out."""
+    length = episode_length(transitions, index)
+    episode = states[:length, index]
+    check_single_episode(episode, index)
+    target_class = recording["native"]["layout_classes"][int(episode[0, COLUMN["target_class"]])]
+    if args.target_class is not None and target_class != args.target_class:
+        return None
+    grounding = None
+    if grounded is not None:
+        grounding = next(entry for entry in grounded["boxes"] if entry["env"] == index)
+        if grounding["object"] is None:
+            return None
+    outcome = episode_outcome(transitions[length - 1, index])
+    basename = f"env-{index:03d}"
+    write_frames(args.out, basename, recording, index, length)
+    entry = {
+        "id": environment_id, "frame_count": length,
+        "duration_seconds": length / recording["native"]["control_hz"],
+        "outcome": outcome, "bucket": int(recording["ended"][length - 1, index]),
+        "start_landed": bool(recording["start_landed"][index] > 0.5),
+        "gps_available": bool(recording["gps_available"][index] > 0.5),
+        "target_class": target_class, "object": int(episode[0, COLUMN["object"]]),
+        "goal": f"{basename}-goal.png",
+        # Language-grounded goal: Gemma's box and the city object it matched (the scored target).
+        "grounding": None if grounding is None else {
+            key: grounding.get(key) for key in ("box", "object", "object_class", "asset", "iou", "answer")},
+        "video": f"{basename}.mp4", "states": episode.tolist(),
+        "transitions": transitions[:length, index].tolist(),
+    }
+    if recording["maps"] is not None:
+        attach_encoder_map(entry, args.out, basename, recording, index, length)
+    if recording["saliency"] is not None:
+        attach_saliency(entry, args.out, basename, episode, recording["saliency"][:length, index], outcome,
+                        recording["grid"])
+    if recording["memory"] is not None:
+        attach_memory_map(entry, args.out, basename, recording, index, length)
+    return entry
+
+
+def build_manifest(args, recording, metadata, grounded, seed, environments):
     width, height = metadata["width"], metadata["height"]
-    manifest = {
+    action_names = recording["native"]["action_names"]
+    return {
         "instruction": None if grounded is None else {
             key: grounded[key] for key in ("instruction", "model", "found", "matched", "match_iou")},
-        "format": "sim-city-replay-v3", "title": "City drone goal replay", "style": styles[args.split],
+        "format": "sim-city-replay-v3", "title": "City drone goal replay", "style": SPLIT_STYLES[args.split],
         "split": args.split, "control_hz": recording["native"]["control_hz"],
         "control_mode": recording["native"]["control_mode"], "action_names": action_names,
         "no_gps_fraction": args.no_gps_fraction,
@@ -381,7 +428,7 @@ def record(args):
         "frame_width": width, "frame_height": height, "video_width": width * 2, "video_height": height,
         "views": {"first_person": [0, 0, width, height], "third_person": [width, 0, width, height]},
         "encoder_map": None if recording["maps"] is None else {
-            "width": width // 16, "height": height // 16, "channels": 3, "dtype": "uint8",
+            "width": width // PATCH, "height": height // PATCH, "channels": 3, "dtype": "uint8",
             "method": "Unpooled patch tokens of the frozen encoder, same pass the policy consumed; "
                       "3-component PCA basis fit on the first frame, 1st/99th percentile of pre-terminal frames."},
         "memory_map": None if recording["memory"] is None else {
@@ -389,7 +436,7 @@ def record(args):
             "layout": "per frame: channel-major [goal evidence, looked-at] x rows x columns, 0-255",
             "method": "the policy's spatial-memory input: top-down, heading-aligned (forward up), drone at the centre"},
         "saliency": None if recording["saliency"] is None else {
-            "width": width // 16, "height": height // 16, "dtype": "uint8",
+            "width": width // PATCH, "height": height // PATCH, "dtype": "uint8",
             "layout": "per frame: width*height patch probabilities conditional on in-view (row-major, scaled "
                       "by the frame maximum), then P(in view)",
             "method": "softmax of the policy's TargetSaliency logits on the frame it acted on"},
@@ -398,12 +445,47 @@ def record(args):
         "actor_inputs": metadata["actor_inputs"], "selected_steps": metadata["steps"],
         "seed": seed, "city_fingerprint": recording["native"]["city_fingerprint"],
         "city_path": recording["native"]["city_path"],
-        "state_fields": STATE_FIELDS, "transition_fields": transition_fields,
+        "state_fields": STATE_FIELDS, "transition_fields": action_names + OUTCOME_FIELDS,
         "state_semantics": "Pre-action poses and diagnostics. Terminal flag belongs to the action applied in the same "
                            "record; no autoreset pose is appended.",
         "third_person_attitude": TORQUE_NOTE,
         "environments": environments,
     }
+
+
+def summarize(out, environments):
+    kinds = [e["diagnosis"]["failure_kind"] for e in environments if e.get("diagnosis")]
+    return {"replay": str(out.resolve()), "environments": len(environments),
+            "outcomes": {kind: sum(e["outcome"] == kind for e in environments) for kind in REPLAY_OUTCOMES},
+            "failure_kinds": {kind: kinds.count(kind) for kind in FAILURE_KINDS}}
+
+
+def record(args):
+    renderer = check_record_args(args)
+    saved = load_checkpoint(args.checkpoint)
+    metadata = saved["metadata"]
+    features = checkpoint_features(metadata, torch.device("cuda:0"))
+    seed = requested_seed(args)
+    grounded = load_grounding(args)
+    if grounded is not None:
+        seed, args.appearance = grounded["seed"], grounded["appearance"]
+    recording = capture(args, saved, features, seed, SPLIT_STYLES[args.split], args.no_gps_fraction,
+                        args.appearance, grounded)
+    torch.cuda.empty_cache()  # Release this exporter's unused memory before the renderer process.
+    if args.target_class is not None and args.target_class not in recording["native"]["target_classes"]:
+        raise ValueError(f"--target-class must be one of {', '.join(recording['native']['target_classes'])}")
+    states, transitions = recording["states"], recording["transitions"]
+    if not np.isfinite(states).all() or not np.isfinite(transitions).all():
+        raise RuntimeError("native recording contains non-finite state or transitions")
+    args.out.mkdir(parents=True)
+    environments = []
+    for index in range(args.num_envs):
+        entry = record_environment(args, recording, states, transitions, index, grounded, len(environments))
+        if entry is not None:
+            environments.append(entry)
+    if not environments:
+        raise RuntimeError("no recorded episode matches the --target-class filter or has a grounded goal box")
+    manifest = build_manifest(args, recording, metadata, grounded, seed, environments)
     staging = args.out / "recording.json"
     staging.write_text(json.dumps(manifest, allow_nan=False) + "\n")
     subprocess.run([str(renderer), "--recording", str(staging.resolve())], check=True)
@@ -414,13 +496,7 @@ def record(args):
     staging.replace(args.out / "manifest.json")
     for env_entry in environments:
         (args.out / env_entry["video"]).with_suffix(".rgb").unlink()
-    kinds = [e["diagnosis"]["failure_kind"] for e in environments if e.get("diagnosis")]
-    print(json.dumps({"replay": str(args.out.resolve()), "environments": len(environments),
-                      "outcomes": {kind: sum(e["outcome"] == kind for e in environments)
-                                   for kind in ("success", "collision", "out_of_bounds", "timeout")},
-                      "failure_kinds": {kind: kinds.count(kind) for kind in
-                                        ("never_visible", "visible_not_detected", "detected_not_reached")}},
-                     indent=2))
+    print(json.dumps(summarize(args.out, environments), indent=2))
 
 
 def main():

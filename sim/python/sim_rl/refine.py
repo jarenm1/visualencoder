@@ -20,7 +20,6 @@ the final student. Acceptance is decided only by ``encoder_gate.py``.
 from __future__ import annotations
 
 import json
-import math
 import time
 from pathlib import Path
 
@@ -29,15 +28,36 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from visenc.models import Student, load_encoder, load_lingbot, save_backbone
+from visenc.models import load_encoder
 
 from .artifacts import emit
-from .posttrain import anchor_batch, image_array
+from .finetune import (BACKBONE_WEIGHT_DECAY, GRAD_CLIP, HEAD_WEIGHT_DECAY, LOG_EVERY, anchor_batch, image_array,
+                       last_block_modules, log_line, open_student, save_student, warmup_cosine)
+from .mine import ROUND_STEP_STRIDE
 
 SMALL_PATCHES = 8          # an object covering at most this many patches in a frame counts as small
 PATCHES_PER_OBJECT = 8     # patches sampled per small object per frame
 PATCHES_PER_FRAME = 24     # labelled patches sampled per frame
 PARTNER_STEPS = 100        # a frame's partner is another frame of the same flight within this many steps
+FLIGHT_CATALOG_STRIDE = 1_000_000   # catalog indices are below this; a flight is (round, catalog entry)
+PROJECTOR_HIDDEN, PROJECTOR_DIM = 512, 128
+
+
+def same_flight_partners(catalog, step):
+    """Per frame, the other frames of its flight (same round and catalog entry) within PARTNER_STEPS."""
+    flight = (step // ROUND_STEP_STRIDE) * FLIGHT_CATALOG_STRIDE + catalog
+    order = np.lexsort((step, flight))
+    partners = [np.empty(0, dtype=np.int64)] * len(catalog)
+    start = 0
+    while start < len(order):
+        end = start
+        while end < len(order) and flight[order[end]] == flight[order[start]]:
+            end += 1
+        members = order[start:end]
+        for i in members:
+            partners[i] = members[(np.abs(step[members] - step[i]) <= PARTNER_STEPS) & (members != i)]
+        start = end
+    return partners
 
 
 class Flights:
@@ -46,21 +66,8 @@ class Flights:
     def __init__(self, path: Path):
         self.images = np.load(path / "images.npy", mmap_mode="r")                  # [N,3,H,W] uint8
         self.objects = np.load(path / "patch_object.npy", mmap_mode="r")           # [N,P] int32
-        catalog, step = np.load(path / "catalog.npy"), np.load(path / "step.npy")
         # A mined frame's flight is (round, catalog entry); partners are its other frames nearby in time.
-        flight = (step // 10_000) * 1_000_000 + catalog
-        order = np.lexsort((step, flight))
-        self.partners = [np.empty(0, dtype=np.int64)] * len(catalog)
-        start = 0
-        while start < len(order):
-            end = start
-            while end < len(order) and flight[order[end]] == flight[order[start]]:
-                end += 1
-            members = order[start:end]
-            for i in members:
-                near = members[(np.abs(step[members] - step[i]) <= PARTNER_STEPS) & (members != i)]
-                self.partners[i] = near
-            start = end
+        self.partners = same_flight_partners(np.load(path / "catalog.npy"), np.load(path / "step.npy"))
         self.paired = np.flatnonzero([len(p) > 0 for p in self.partners])
 
     def sample_pairs(self, count, rng):
@@ -124,6 +131,35 @@ def supcon(features, labels, temperature):
     return -((log_prob * positives).sum(1)[valid] / count[valid]).mean()
 
 
+def teacher_targets(teacher, images, views, simulator_start):
+    """Normalized teacher CLS and patch features. Simulator anchors (from ``simulator_start`` on) keep the
+    original distillation's target: the teacher features averaged over a pose's ``views`` appearance
+    views (one representation per physical state)."""
+    with torch.no_grad():
+        t_cls, t_patch = teacher(images)
+        t_cls, t_patch = F.normalize(t_cls.float(), dim=-1), F.normalize(t_patch.float(), dim=-1)
+        start = simulator_start
+        t_cls[start:] = t_cls[start:].unflatten(0, (-1, views)).mean(1, keepdim=True).expand(-1, views, -1).flatten(0, 1)
+        t_patch[start:] = (t_patch[start:].unflatten(0, (-1, views)).mean(1, keepdim=True)
+                           .expand(-1, views, -1, -1).flatten(0, 1))
+    return t_cls, t_patch
+
+
+def distillation_losses(student_cls, student_patch, teacher_cls, teacher_patch, drone_count, real_count,
+                        real_weight):
+    """(hard drone-frame loss, anchor loss, per-patch gap). Rows are ordered drone, real, simulator."""
+    cls_gap = 1 - F.cosine_similarity(student_cls.float(), teacher_cls.float(), dim=-1)           # [B]
+    patch_gap = 1 - F.cosine_similarity(student_patch.float(), teacher_patch.float(), dim=-1)      # [B,P]
+    m, r = drone_count, real_count
+    # Hard distillation on drone frames: patches weighted by their (detached) student-teacher gap.
+    weight = patch_gap[:m].detach()
+    weight = weight / weight.mean().clamp_min(1e-6)
+    loss_hard = (weight * patch_gap[:m]).mean() + cls_gap[:m].mean()
+    loss_anchor = (real_weight * (patch_gap[m:m + r].mean() + cls_gap[m:m + r].mean())
+                   + patch_gap[m + r:].mean() + cls_gap[m + r:].mean())
+    return loss_hard, loss_anchor, patch_gap
+
+
 def refine(args):
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
@@ -132,18 +168,13 @@ def refine(args):
     out.mkdir(parents=True, exist_ok=False)
     (out / "args.json").write_text(json.dumps(vars(args), indent=2, default=str))
 
-    student = Student(load_lingbot(args.base / "student", pretrained=True), 1024)
-    heads = torch.load(args.base / "heads.pt", map_location="cpu")
-    student.cls_head.load_state_dict(heads["cls_head"])
-    student.patch_head.load_state_dict(heads["patch_head"])
+    student = open_student(args.base, device)
     backbone = student.backbone
-    blocks = backbone.model.blocks
-    trainable = list(blocks[len(blocks) - args.train_blocks:]) + [backbone.model.norm]
-    student.requires_grad_(False)
+    trainable = last_block_modules(backbone, args.train_blocks)
     for module in trainable:
         module.requires_grad_(True)
-    student = student.to(device)
-    projector = nn.Sequential(nn.Linear(backbone.dim, 512), nn.GELU(), nn.Linear(512, 128)).to(device)
+    projector = nn.Sequential(nn.Linear(backbone.dim, PROJECTOR_HIDDEN), nn.GELU(),
+                              nn.Linear(PROJECTOR_HIDDEN, PROJECTOR_DIM)).to(device)
     teacher = load_encoder(args.teacher).to(device).eval().requires_grad_(False)
 
     flights = Flights(args.mined)
@@ -152,60 +183,39 @@ def refine(args):
     if len({len(view) for view in sim_views}) != 1:
         raise ValueError("--sim-views must be views of the same poses (equal lengths)")
     backbone_params = [p for module in trainable for p in module.parameters()]
-    optimizer = torch.optim.AdamW([{"params": backbone_params, "lr": args.lr, "weight_decay": 0.05},
-                                   {"params": list(projector.parameters()), "lr": args.head_lr, "weight_decay": 1e-4}])
+    optimizer = torch.optim.AdamW([{"params": backbone_params, "lr": args.lr, "weight_decay": BACKBONE_WEIGHT_DECAY},
+                                   {"params": list(projector.parameters()), "lr": args.head_lr,
+                                    "weight_decay": HEAD_WEIGHT_DECAY}])
     base_lrs = [group["lr"] for group in optimizer.param_groups]
     log = (out / "log.jsonl").open("w")
     started = time.perf_counter()
     for step in range(args.steps):
-        warm = min(1.0, (step + 1) / args.warmup)
-        decay = 0.5 * (1 + math.cos(math.pi * step / args.steps))
-        for group, lr in zip(optimizer.param_groups, base_lrs):
-            group["lr"] = lr * warm * (0.1 + 0.9 * decay)
+        warmup_cosine(optimizer, base_lrs, step, args.warmup, args.steps)
         frames, labels = flights.batch(flights.sample_pairs(args.pairs, rng), device)
         anchors_real = anchor_batch(real, args.real_batch, rng, device)
         anchors_sim = view_batch(sim_views, args.sim_batch, rng, device)
         images = torch.cat((frames, anchors_real, anchors_sim))
+        drone_count, real_count = len(frames), len(anchors_real)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            with torch.no_grad():
-                t_cls, t_patch = teacher(images)
-                # Simulator anchors keep the original distillation's target: the teacher features
-                # averaged over a pose's appearance views (one representation per physical state).
-                t_cls, t_patch = F.normalize(t_cls.float(), dim=-1), F.normalize(t_patch.float(), dim=-1)
-                v, start = len(sim_views), len(frames) + len(anchors_real)
-                t_cls[start:] = t_cls[start:].unflatten(0, (-1, v)).mean(1, keepdim=True).expand(-1, v, -1).flatten(0, 1)
-                t_patch[start:] = (t_patch[start:].unflatten(0, (-1, v)).mean(1, keepdim=True)
-                                   .expand(-1, v, -1, -1).flatten(0, 1))
+            t_cls, t_patch = teacher_targets(teacher, images, len(sim_views), drone_count + real_count)
             cls, tokens = backbone(images)
             s_cls, s_patch = student.cls_head(cls), student.patch_head(tokens)
-        cls_gap = 1 - F.cosine_similarity(s_cls.float(), t_cls.float(), dim=-1)            # [B]
-        patch_gap = 1 - F.cosine_similarity(s_patch.float(), t_patch.float(), dim=-1)       # [B,P]
-        m, r = len(frames), len(anchors_real)
-        # Hard distillation on drone frames: patches weighted by their (detached) student-teacher gap.
-        weight = patch_gap[:m].detach()
-        weight = weight / weight.mean().clamp_min(1e-6)
-        loss_hard = (weight * patch_gap[:m]).mean() + cls_gap[:m].mean()
-        loss_anchor = (args.real_weight * (patch_gap[m:m + r].mean() + cls_gap[m:m + r].mean())
-                       + patch_gap[m + r:].mean() + cls_gap[m + r:].mean())
+        loss_hard, loss_anchor, patch_gap = distillation_losses(s_cls, s_patch, t_cls, t_patch, drone_count,
+                                                                real_count, args.real_weight)
         rows, cols, objects = sample_patches(labels, rng)
         loss_contrast = supcon(projector(tokens[rows, cols].float()), objects, args.temperature)
         loss = loss_anchor + args.hard_weight * loss_hard + args.contrast_weight * loss_contrast
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(backbone_params + list(projector.parameters()), 1.0)
+        torch.nn.utils.clip_grad_norm_(backbone_params + list(projector.parameters()), GRAD_CLIP)
         optimizer.step()
-        if step % 50 == 0 or step + 1 == args.steps:
-            record = {"step": step, "loss_anchor": loss_anchor.item(), "loss_hard": loss_hard.item(),
-                      "loss_contrast": loss_contrast.item(), "contrast_patches": len(objects),
-                      "real_patch_gap": patch_gap[m:m + r].mean().item(),
-                      "seconds": round(time.perf_counter() - started, 1),
-                      "peak_mem_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2)}
-            log.write(json.dumps(record) + "\n")
-            log.flush()
-            print(json.dumps(record), flush=True)
+        if step % LOG_EVERY == 0 or step + 1 == args.steps:
+            log_line(log, {"step": step, "loss_anchor": loss_anchor.item(), "loss_hard": loss_hard.item(),
+                           "loss_contrast": loss_contrast.item(), "contrast_patches": len(objects),
+                           "real_patch_gap": patch_gap[drone_count:drone_count + real_count].mean().item(),
+                           "seconds": round(time.perf_counter() - started, 1),
+                           "peak_mem_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2)})
     log.close()
-    save_backbone(student.backbone, out / "student")
-    torch.save({"cls_head": student.cls_head.state_dict(), "patch_head": student.patch_head.state_dict()},
-               out / "heads.pt")
+    save_student(student, out)
     emit({"base": str(args.base), "teacher": args.teacher, "mined": str(args.mined), "steps": args.steps,
           "frames": len(flights.images), "paired_frames": len(flights.paired)}, out / "summary.json")

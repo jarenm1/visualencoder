@@ -7,6 +7,14 @@ import numpy as np
 
 from .tracks import CLASS_THRESHOLD, CONFIRM_HITS, MAX_RANGE_M, MIN_PATCHES
 
+# A patch joins its neighbour's object while their depths differ by at most
+# DEPTH_JOIN_M + DEPTH_JOIN_FRACTION * depth.
+DEPTH_JOIN_M = 2.0
+DEPTH_JOIN_FRACTION = 0.15
+# A detection updates a track when it lies within MERGE_RADIUS_M + MERGE_RADIUS_PER_WEIGHT / weight of it.
+MERGE_RADIUS_M = 2.0
+MERGE_RADIUS_PER_WEIGHT = 0.15
+
 
 @dataclass
 class Landmark:
@@ -28,7 +36,7 @@ def detections(depth, probability, points, grid):
             y, x = divmod(index, cols)
             for nearby in (index - cols if y else -1, index + cols if y + 1 < rows else -1,
                            index - 1 if x else -1, index + 1 if x + 1 < cols else -1):
-                if nearby >= 0 and eligible[nearby] and abs(depth[index] - depth[nearby]) <= 2 + 0.15 * depth[index]:
+                if nearby >= 0 and eligible[nearby] and abs(depth[index] - depth[nearby]) <= DEPTH_JOIN_M + DEPTH_JOIN_FRACTION * depth[index]:
                     eligible[nearby] = False
                     group.append(nearby)
         if len(group) < MIN_PATCHES:
@@ -48,7 +56,7 @@ class VisionLandmarks:
         available = set(range(len(self.tracks)))
         for point, weight, patches in detections(depth, probability, points, grid):
             nearest = min(available, key=lambda i: np.linalg.norm(self.tracks[i].point - point), default=None)
-            if nearest is not None and np.linalg.norm(self.tracks[nearest].point - point) <= 2 + 0.15 / weight:
+            if nearest is not None and np.linalg.norm(self.tracks[nearest].point - point) <= MERGE_RADIUS_M + MERGE_RADIUS_PER_WEIGHT / weight:
                 track = self.tracks[nearest]
                 track.point += (point - track.point) * (weight / (track.weight + weight))
                 track.weight += weight

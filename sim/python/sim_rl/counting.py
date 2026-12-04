@@ -25,6 +25,7 @@ from .tracks import CLASS_THRESHOLD, CONFIRM_HITS, ObjectTracks
 
 TRUE_PATCHES = 2
 VEHICLE = CLASSES.index("vehicle")
+TRUTH_BANDS = ((0, 0, "0"), (1, 2, "1-2"), (3, 5, "3-5"), (6, 1000, "6+"))   # (low, high, label) of true counts
 
 
 @torch.no_grad()
@@ -62,6 +63,23 @@ def count_flights(env, features, heads, steps, seed, appearance):
     return tracks.count(), (seen_frames >= CONFIRM_HITS).sum(-1)
 
 
+def summarize_counts(estimate, truth):
+    """Count-error summary of per-flight CPU float tensors ``estimate`` and ``truth``."""
+    error = estimate - truth
+    by_truth = {}
+    for low, high, label in TRUTH_BANDS:
+        in_band = (truth >= low) & (truth <= high)
+        if in_band.any():
+            by_truth[label] = {"flights": int(in_band.sum()), "mean_true": float(truth[in_band].mean()),
+                               "mean_estimate": float(estimate[in_band].mean()),
+                               "mean_abs_error": float(error[in_band].abs().mean()),
+                               "exact": float((error[in_band] == 0).float().mean())}
+    return {"flights": int(truth.numel()), "true_mean": float(truth.mean()),
+            "estimate_mean": float(estimate.mean()), "mean_abs_error": float(error.abs().mean()),
+            "mean_signed_error": float(error.mean()), "exact": float((error == 0).float().mean()),
+            "within_one": float((error.abs() <= 1).float().mean()), "by_true_count": by_truth}
+
+
 def count_eval_command(args, started):
     from .features import FrozenFeatures
     device = torch.device("cuda:0")
@@ -69,22 +87,11 @@ def count_eval_command(args, started):
     heads = load_heads(args.heads, features, device)
     with CudaEnv(args.library, args.num_envs, TEST_SEED, args.width, args.height, TEST_STYLE, "velocity", args.city,
                  start_distance=tuple(args.start_distance)) as env, env.execution():
-        rows = [count_flights(env, features, heads, args.steps, TEST_SEED + r, args.appearance) for r in range(args.rounds)]
+        rows = [count_flights(env, features, heads, args.steps, TEST_SEED + r, args.appearance)
+                for r in range(args.rounds)]
     estimate = torch.cat([r[0] for r in rows]).float().cpu()
     truth = torch.cat([r[1] for r in rows]).float().cpu()
-    error = estimate - truth
-    by_truth = {}
-    for low, high, label in ((0, 0, "0"), (1, 2, "1-2"), (3, 5, "3-5"), (6, 1000, "6+")):
-        rows_in = (truth >= low) & (truth <= high)
-        if rows_in.any():
-            by_truth[label] = {"flights": int(rows_in.sum()), "mean_true": float(truth[rows_in].mean()),
-                               "mean_estimate": float(estimate[rows_in].mean()),
-                               "mean_abs_error": float(error[rows_in].abs().mean()),
-                               "exact": float((error[rows_in] == 0).float().mean())}
     result = {"encoder": features.spec, "heads": str(args.heads), "steps": args.steps,
-              "flights": int(truth.numel()), "true_mean": float(truth.mean()), "estimate_mean": float(estimate.mean()),
-              "mean_abs_error": float(error.abs().mean()), "mean_signed_error": float(error.mean()),
-              "exact": float((error == 0).float().mean()), "within_one": float((error.abs() <= 1).float().mean()),
-              "by_true_count": by_truth}
+              **summarize_counts(estimate, truth)}
     print(json.dumps(result), flush=True)
     emit(result, args.out)
