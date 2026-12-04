@@ -4,12 +4,11 @@
 # evaluated right after training (reports/overnight/<name>), then one combined report at the end.
 # Safe to re-run: finished runs and evals are skipped, crashed runs are redone.
 set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd "$(dirname "$0")/.."
 
 TEACHER=lingbot:large
-DINOV3_L=hf:facebook/dinov3-vitl16-pretrain-lvd1689m
 COMMON=(--data data/train-v2 --student lingbot:small --steps 10000 --batch-size 32)
-REGION=(0 0 245 245)
 mkdir -p reports/overnight
 
 stamp() { date '+%F %T'; }
