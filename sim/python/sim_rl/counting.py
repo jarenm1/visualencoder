@@ -15,6 +15,8 @@ import json
 
 import torch
 
+from .artifacts import emit
+from .protocol import TEST_SEED, TEST_STYLE
 from .curriculum import fixed_lanes
 from .memory import SpatialMemory
 from .native import PATCH, CudaEnv
@@ -61,7 +63,6 @@ def count_flights(env, features, heads, steps, seed, appearance):
 
 
 def count_eval_command(args, started):
-    from .cli import TEST_SEED, TEST_STYLE, emit
     from .features import FrozenFeatures
     device = torch.device("cuda:0")
     features = FrozenFeatures(args.encoder, device, args.encoder_precision)

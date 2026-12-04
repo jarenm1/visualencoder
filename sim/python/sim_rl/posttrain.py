@@ -31,7 +31,8 @@ from visenc.distill import cosine_loss
 from visenc.evaluate import sample_name
 from visenc.models import Student, load_encoder, load_lingbot, save_backbone
 
-from .cli import emit, load_checkpoint, sha256
+from .artifacts import emit, sha256
+from .checkpoints import load_checkpoint
 from .model import GOAL_POOL, PatchMatchSaliency, TargetSaliency, goal_tokens, saliency_loss, saliency_targets
 
 GRID = (15, 20)

@@ -26,6 +26,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .curriculum import fixed_lanes
+from .artifacts import emit
+from .protocol import TEST_SEED, TEST_STYLE, TRAIN_STYLE
 from .native import PATCH, CudaEnv
 
 CLASSES = ("none", "building", "vegetation", "vehicle", "prop")
@@ -210,7 +212,6 @@ def train_heads(tokens, frames, grid, epochs, batch_size, learning_rate, seed):
 
 
 def perception_command(args, started):
-    from .cli import TEST_SEED, TEST_STYLE, TRAIN_STYLE, emit
     from .features import FrozenFeatures
     device = torch.device("cuda:0")
     splits = {}

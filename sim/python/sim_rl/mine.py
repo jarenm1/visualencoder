@@ -25,8 +25,10 @@ import json
 import numpy as np
 import torch
 
-from .cli import (TEST_SEED, TEST_STYLE, TRAIN_STYLE, VALIDATION_SEED, VALIDATION_STYLE, build_policy,
-                  emit, load_checkpoint, sha256, validate_checkpoint)
+from .protocol import TEST_SEED, TEST_STYLE, TRAIN_STYLE, VALIDATION_SEED, VALIDATION_STYLE
+from .policies import build_policy
+from .artifacts import emit, sha256
+from .checkpoints import load_checkpoint, validate_checkpoint
 from .curriculum import fixed_lanes
 from .features import checkpoint_features, crop_goals
 from .memory import SpatialMemory, observe as observe_memory

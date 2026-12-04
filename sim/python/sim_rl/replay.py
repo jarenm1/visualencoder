@@ -11,8 +11,10 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .cli import (DEFAULT_LIBRARY, ROOT, TEST_SEED, TEST_STYLE, TRAIN_STYLE, VALIDATION_SEED,
-                  VALIDATION_STYLE, build_policy, load_checkpoint, sha256, validate_checkpoint)
+from .artifacts import DEFAULT_LIBRARY, ROOT, sha256
+from .protocol import TEST_SEED, TEST_STYLE, TRAIN_STYLE, VALIDATION_SEED, VALIDATION_STYLE
+from .policies import build_policy
+from .checkpoints import load_checkpoint, validate_checkpoint
 from .curriculum import fixed_lanes
 from .features import RefreshedGoals, checkpoint_features, crop_goals, square_goal_box
 from .memory import CHANNELS, EGO, EGO_RADIUS, SpatialMemory, observe as observe_memory

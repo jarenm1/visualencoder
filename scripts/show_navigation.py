@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "sim/python")]
-from sim_rl.cli import MIN_EPISODES  # noqa: E402
+from sim_rl.protocol import MIN_EPISODES  # noqa: E402
 from sim_rl.features import ARMS  # noqa: E402
 from sim_rl.native import ABI_VERSION, TASK  # noqa: E402
 

@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from sim_profile import profile
-from sim_rl.cli import DEFAULT_LIBRARY
+from sim_rl.artifacts import DEFAULT_LIBRARY
 from sim_rl.features import FrozenFeatures
 from sim_rl.native import CudaEnv
 
