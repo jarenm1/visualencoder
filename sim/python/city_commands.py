@@ -7,6 +7,7 @@ import math
 import re
 
 import numpy as np
+import torch
 
 _TYPES = ("building", "car", "vehicle", "truck", "van", "taxi", "house")
 _NON_CAR_ASSETS = ("cars:delivery", "cars:truck", "cars:van")
@@ -18,6 +19,11 @@ _OBJECT = re.compile(r"(?:move|go|fly|return) to (?:object|landmark) #?(\d{1,8})
 _COLOR = re.compile(r"\b(red|blue|green|yellow|black|white|orange|purple|brown|gr[ae]y|silver|pink|beige)\b",
                     re.IGNORECASE)
 SCAN_SECONDS = 12
+
+# Waypoint actor command contract: sensors 14-16 hold the target in the drone frame, 17-19 the clock and radius.
+COMMAND_SCALE_M = 32
+RIGHT_SENSOR, UP_SENSOR, FORWARD_SENSOR = 14, 15, 16
+REMAINING_SENSOR, ACTIVE_SENSOR, RADIUS_SENSOR = 17, 18, 19
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,23 @@ def parse_plan(text: str, instruction: str) -> Intent | None:
         case {"action": "scan"} if len(plan) == 1:
             return Intent()
     return None
+
+
+def actor_command(proprio, poses, target, remaining, radius):
+    """Replace *all* native target/clock lanes with the external command contract."""
+    x, y, z, w = poses[:, 3:].unbind(-1)
+    forward = torch.nn.functional.normalize(torch.stack((-2 * (x*z+w*y), 2*(x*x+y*y)-1), -1), dim=-1)
+    relative = target - poses[:, :3]
+    fx, fz = forward.unbind(-1)
+    rx, ry, rz = relative.unbind(-1)
+    sensors = proprio.clone()
+    sensors[:, RIGHT_SENSOR] = (-fz * rx + fx * rz) / COMMAND_SCALE_M
+    sensors[:, UP_SENSOR] = ry / COMMAND_SCALE_M
+    sensors[:, FORWARD_SENSOR] = -(fx * rx + fz * rz) / COMMAND_SCALE_M
+    sensors[:, REMAINING_SENSOR] = remaining
+    sensors[:, ACTIVE_SENSOR] = 1
+    sensors[:, RADIUS_SENSOR] = radius / COMMAND_SCALE_M
+    return sensors
 
 
 class Landmarks:

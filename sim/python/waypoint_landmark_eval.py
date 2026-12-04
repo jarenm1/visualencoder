@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from city_commands import SCAN_SECONDS, Landmarks, parse_move
+from city_commands import SCAN_SECONDS, Landmarks, actor_command, parse_move
 from grounding import box_distance, rotate
 from sim_rl.artifacts import DEFAULT_LIBRARY, sha256
 from sim_rl.protocol import TEST_SEED, TEST_STYLE
@@ -64,23 +64,6 @@ def identify(track, labels, lane):
     ids, counts = np.unique(hits, return_counts=True)
     best = counts.argmax()
     return int(ids[best]) if ids[best] >= 0 and 2 * counts[best] > len(hits) else None
-
-
-def actor_command(proprio, poses, target, remaining, radius):
-    """Replace *all* native target/clock lanes with the external command contract."""
-    x, y, z, w = poses[:, 3:].unbind(-1)
-    forward = torch.nn.functional.normalize(torch.stack((-2 * (x*z+w*y), 2*(x*x+y*y)-1), -1), dim=-1)
-    relative = target - poses[:, :3]
-    fx, fz = forward.unbind(-1)
-    rx, ry, rz = relative.unbind(-1)
-    sensors = proprio.clone()
-    sensors[:, 14] = (-fz * rx + fx * rz) / 32
-    sensors[:, 15] = ry / 32
-    sensors[:, 16] = -(fx * rx + fz * rz) / 32
-    sensors[:, 17] = remaining
-    sensors[:, 18] = 1
-    sensors[:, 19] = radius / 32
-    return sensors
 
 
 def fly(env, features, policy, rays, grid, objects, reset, arm):
