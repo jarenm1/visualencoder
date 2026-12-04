@@ -119,7 +119,7 @@ def clamped_area(box):
 
 
 def bench_row(index, privileged, diagnostics, layout, visible, box_for):
-    """One mined frame's grounding result; ``box_for(image, instruction)`` -> (box, answer, latency)."""
+    """One mined frame's grounding result; ``box_for(index, instruction)`` -> (box, answer, latency)."""
     asset = layout[int(diagnostics[index, 27])]["asset"]
     instruction = f"Fly to the {object_phrase(asset)}."
     box, answer, latency = box_for(index, instruction)

@@ -19,7 +19,8 @@ from PIL import Image
 
 from agent import Agent, summarize
 from city_commands import SCAN_SECONDS, Landmarks, Scan, parse_move, parse_plan, planner_prompt
-from grounding import MATCH_IOU, box_distance, iou, object_boxes, project_boxes, rotate, start_camera
+from grounding import (MATCH_IOU, box_distance, groundable_indices, iou, object_boxes, project_boxes, rotate,
+                       start_camera)
 from gemma_model import ask, detect
 from reference_library import ReferenceLibrary
 from sim_rl.artifacts import DEFAULT_LIBRARY
@@ -34,7 +35,6 @@ from sim_rl.policies import build_policy
 from sim_rl.protocol import TEST_STYLE
 from sim_rl.tracks import CLASS_THRESHOLD, ObjectTracks
 
-TARGET_CLASSES = ("building", "vehicle", "vegetation", "prop")
 VEHICLE = CLASSES.index("vehicle")
 MEMORY_IMAGE_EVERY = 6            # control ticks between spatial-memory map images (5 Hz at 30 Hz)
 LANDMARK_OBSERVE_EVERY = 5        # control ticks between city-landmark observations (waypoint mode)
@@ -104,7 +104,7 @@ class Pilot:
                            meta["control_mode"], start_distance=start)
         self.hz, self.appearance = args.hz, args.appearance
         layout = json.loads((self.env.city_path / "layout.json").read_text())
-        targets = [i for i, o in enumerate(layout["objects"]) if o["class"] in TARGET_CLASSES]
+        targets = groundable_indices(layout["objects"])
         centers, halves = object_boxes(layout["objects"], targets)
         self.objects = {"index": np.array(targets), "center": centers, "half": halves,
                         "class": np.array([layout["objects"][i]["class"] for i in targets]),
