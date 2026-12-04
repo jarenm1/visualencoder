@@ -86,37 +86,55 @@ impl Capture {
     }
 }
 
+const CHASE_RADIUS: f32 = 0.12;
+const CHASE_BEHIND: f32 = 4.6;
+const CHASE_HEIGHT: f32 = 2.5;
+/// Below this distance the default chase offset is clipped too close to be useful.
+const PREFERRED_CHASE_DISTANCE: f32 = 2.0;
+const CHASE_FOV_DEGREES: f32 = 60.0;
+const CHASE_NEAR: f32 = 0.025;
+const CHASE_MIN_FAR: f32 = 100.0;
+const CHASE_FAR_SCENE_FACTOR: f32 = 4.0;
+const MIN_CAMERA_OFFSET_SQUARED: f32 = 0.01;
+const CLIP_SEARCH_STEPS: u32 = 12;
+const CLIP_MARGIN: f32 = 0.04;
+
 pub(crate) fn chase_camera(scene: &CityScene, pose: &Pose) -> Result<Camera> {
     let target = Vec3::from_array(pose.position);
     // Follow the recorded body heading, i.e. where the policy camera points.
     let forward = proxy::heading(pose.rotation);
     let right = forward.cross(Vec3::Y);
-    let radius = 0.12;
-    ensure!(!scene.sweep_hits(target.to_array(), target.to_array(), radius, 0),
+    ensure!(!scene.sweep_hits(target.to_array(), target.to_array(), CHASE_RADIUS, 0),
         "recorded drone pose is inside city geometry; no collision-safe chase camera origin");
-    let desired = -forward * 4.6 + Vec3::Y * 2.5;
-    let mut offset = clip(scene, target, desired, radius);
+    let desired = -forward * CHASE_BEHIND + Vec3::Y * CHASE_HEIGHT;
+    let mut offset = clip(scene, target, desired, CHASE_RADIUS);
     // Prefer the normal behind-and-above camera, even when mildly clipped.
     // In a narrow alley, choose a longer unobstructed elevated/side view instead
     // of putting the camera inside a wall or collapsing it into the proxy.
-    if offset.length() < 2.0 {
-        for candidate in [
-            -forward * 2.0 + Vec3::Y * 4.5,
-            -forward * 0.3 + Vec3::Y * 5.0,
-            -forward * 2.5 + right * 3.0 + Vec3::Y * 2.5,
-            -forward * 2.5 - right * 3.0 + Vec3::Y * 2.5,
-            forward * 3.5 + Vec3::Y * 2.5,
-        ] {
-            let clear = clip(scene, target, candidate, radius);
+    if offset.length() < PREFERRED_CHASE_DISTANCE {
+        for candidate in fallback_offsets(forward, right) {
+            let clear = clip(scene, target, candidate, CHASE_RADIUS);
             if clear.length_squared() > offset.length_squared() {
                 offset = clear;
             }
         }
     }
-    ensure!(offset.length_squared() > 0.01, "no collision-safe chase camera position around recorded pose");
+    ensure!(offset.length_squared() > MIN_CAMERA_OFFSET_SQUARED,
+        "no collision-safe chase camera position around recorded pose");
     Ok(Camera { eye: target + offset, target, up: Vec3::Y,
-        vertical_fov_radians: 60.0_f32.to_radians(), near: 0.025,
-        far: (scene.half_extent * 4.0).max(100.0) })
+        vertical_fov_radians: CHASE_FOV_DEGREES.to_radians(), near: CHASE_NEAR,
+        far: (scene.half_extent * CHASE_FAR_SCENE_FACTOR).max(CHASE_MIN_FAR) })
+}
+
+/// Candidate chase offsets tried in order; the longest unobstructed one wins.
+fn fallback_offsets(forward: Vec3, right: Vec3) -> [Vec3; 5] {
+    [
+        -forward * 2.0 + Vec3::Y * 4.5,
+        -forward * 0.3 + Vec3::Y * 5.0,
+        -forward * 2.5 + right * 3.0 + Vec3::Y * 2.5,
+        -forward * 2.5 - right * 3.0 + Vec3::Y * 2.5,
+        forward * 3.5 + Vec3::Y * 2.5,
+    ]
 }
 
 fn clip(scene: &CityScene, origin: Vec3, offset: Vec3, radius: f32) -> Vec3 {
@@ -127,9 +145,9 @@ fn clip(scene: &CityScene, origin: Vec3, offset: Vec3, radius: f32) -> Vec3 {
     // Exact triangle swept spheres, not layout/AABB proxies. Binary search is
     // bounded and the final margin keeps the near plane away from the surface.
     let (mut low, mut high) = (0.0, 1.0);
-    for _ in 0..12 {
+    for _ in 0..CLIP_SEARCH_STEPS {
         let middle = (low + high) * 0.5;
         if hits(middle) { high = middle; } else { low = middle; }
     }
-    offset * (low - 0.04 / offset.length()).max(0.0)
+    offset * (low - CLIP_MARGIN / offset.length()).max(0.0)
 }

@@ -71,6 +71,14 @@ impl core::fmt::Display for InvalidStepParams {
 
 impl core::error::Error for InvalidStepParams {}
 
+fn finite_nonnegative(value: f32) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+fn finite_positive(value: f32) -> bool {
+    value.is_finite() && value > 0.0
+}
+
 impl StepParams {
     pub fn new(
         dt: f32,
@@ -82,24 +90,17 @@ impl StepParams {
     ) -> Result<Self, InvalidStepParams> {
         let inverse_mass = 1.0 / mass;
         let inverse_inertia = 1.0 / inertia;
-        if !dt.is_finite()
-            || dt < 0.0
-            || !mass.is_finite()
-            || mass <= 0.0
-            || !inertia.is_finite()
-            || inertia <= 0.0
-            || !inverse_mass.is_finite()
-            || inverse_mass <= 0.0
-            || !inverse_inertia.is_finite()
-            || inverse_inertia <= 0.0
-            || !linear_damping.is_finite()
-            || linear_damping < 0.0
-            || !angular_damping.is_finite()
-            || angular_damping < 0.0
-            || !gravity.iter().all(|v| v.is_finite())
-            || !(linear_damping * dt).is_finite()
-            || !(angular_damping * dt).is_finite()
-        {
+        let valid = finite_nonnegative(dt)
+            && finite_positive(mass)
+            && finite_positive(inertia)
+            && finite_positive(inverse_mass)
+            && finite_positive(inverse_inertia)
+            && finite_nonnegative(linear_damping)
+            && finite_nonnegative(angular_damping)
+            && gravity.iter().all(|v| v.is_finite())
+            && (linear_damping * dt).is_finite()
+            && (angular_damping * dt).is_finite();
+        if !valid {
             return Err(InvalidStepParams);
         }
         Ok(Self {
@@ -152,6 +153,12 @@ impl Default for StepParams {
     }
 }
 
+/// Spawn ranges as `[offset, scale]`: a sample is `offset + unit * scale`.
+const POSITION_XZ: [f32; 2] = [-4.0, 8.0];
+const POSITION_Y: [f32; 2] = [1.0, 2.0];
+const VELOCITY_XZ: [f32; 2] = [-0.5, 1.0];
+const SPIN_Y: [f32; 2] = [0.1, 1.0];
+
 /// Host initialization only: deterministic positions, nonzero velocities, identity
 /// orientations, and zero reserved lanes. Fills existing storage without allocation.
 /// The same seed produces the same prefix regardless of the slice's length.
@@ -159,22 +166,39 @@ pub fn seed_bodies(states: &mut [BodyState], seed: u64) {
     let mut rng = seed;
     for state in states {
         *state = BodyState {
-            position: [random_unit(&mut rng) * 8.0 - 4.0, random_unit(&mut rng) * 2.0 + 1.0, random_unit(&mut rng) * 8.0 - 4.0, 0.0],
-            velocity: [random_unit(&mut rng) - 0.5, 0.0, random_unit(&mut rng) - 0.5, 0.0],
+            position: [
+                uniform(&mut rng, POSITION_XZ),
+                uniform(&mut rng, POSITION_Y),
+                uniform(&mut rng, POSITION_XZ),
+                0.0,
+            ],
+            velocity: [uniform(&mut rng, VELOCITY_XZ), 0.0, uniform(&mut rng, VELOCITY_XZ), 0.0],
             rotation: [0.0, 0.0, 0.0, 1.0],
-            angular_velocity: [0.0, random_unit(&mut rng) + 0.1, 0.0, 0.0],
+            angular_velocity: [0.0, uniform(&mut rng, SPIN_Y), 0.0, 0.0],
         };
     }
 }
 
-// SplitMix64: the high 24 bits map exactly into the f32 unit interval.
+fn uniform(state: &mut u64, [offset, scale]: [f32; 2]) -> f32 {
+    offset + random_unit(state) * scale
+}
+
+// SplitMix64 constants: the golden-ratio increment and the two mixing multipliers.
+const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+const SPLITMIX_MIX_A: u64 = 0xbf58_476d_1ce4_e5b9;
+const SPLITMIX_MIX_B: u64 = 0x94d0_49bb_1331_11eb;
+/// Output shift leaving the high 24 bits, which map exactly into the f32 unit interval.
+const UNIT_SHIFT: u32 = 40;
+/// Distinct values of a 24-bit unit sample (2^24).
+const UNIT_LEVELS: f32 = 16_777_216.0;
+
 fn random_unit(state: &mut u64) -> f32 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    *state = state.wrapping_add(SPLITMIX_GAMMA);
     let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z = (z ^ (z >> 30)).wrapping_mul(SPLITMIX_MIX_A);
+    z = (z ^ (z >> 27)).wrapping_mul(SPLITMIX_MIX_B);
     z ^= z >> 31;
-    (z >> 40) as f32 * (1.0 / 16_777_216.0)
+    (z >> UNIT_SHIFT) as f32 * (1.0 / UNIT_LEVELS)
 }
 
 #[cfg(test)]
@@ -215,6 +239,18 @@ mod tests {
             assert!(bytemuck::cast_slice::<BodyState, f32>(&[state]).iter().all(|v| v.is_finite()));
         }
         assert_eq!(BodyState::default().rotation, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn seeded_spawn_ranges_hold() {
+        let mut bodies = [BodyState::default(); 256];
+        seed_bodies(&mut bodies, 9);
+        for state in bodies {
+            assert!((-4.0..4.0).contains(&state.position[0]) && (-4.0..4.0).contains(&state.position[2]));
+            assert!((1.0..3.0).contains(&state.position[1]));
+            assert!((-0.5..0.5).contains(&state.velocity[0]) && (-0.5..0.5).contains(&state.velocity[2]));
+            assert!((0.1..1.1).contains(&state.angular_velocity[1]));
+        }
     }
 
     #[test]

@@ -202,10 +202,13 @@ pub fn box_anchor(eye: [f32; 3], forward: [f32; 3], center: [f32; 3], half: [f32
     anchor
 }
 
+// Bit-level initial estimate: halves the exponent and adds a mantissa correction.
+const SQRT_SEED_BITS: u32 = 0x1fbd_1df5;
+
 // Newton iterations from a bit-level estimate; core has no sqrt in no_std device code.
 #[inline(always)]
 fn sqrt(x: f32) -> f32 {
-    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fbd_1df5);
+    let mut y = f32::from_bits((x.to_bits() >> 1) + SQRT_SEED_BITS);
     y = 0.5 * (y + x / y);
     y = 0.5 * (y + x / y);
     0.5 * (y + x / y)
