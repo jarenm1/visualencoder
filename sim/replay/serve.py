@@ -11,14 +11,15 @@ the pipeline state. One instruction runs at a time.
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import stat
-import subprocess
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
+
+from instructions import INSTRUCTION_ERROR, REPO, WORKING, LiveConfig, parse_instruction, run_instruction
+from recording import ServedFile, load_recording
 
 
 UI_ROOT = Path(__file__).resolve().parent
@@ -28,127 +29,77 @@ UI_FILES = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
-VIDEO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.mp4\Z")
-MAP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.encoder\Z")
-SALIENCY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.saliency\Z")
-MEMORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.memory\Z")
-GOAL_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*-goal\.png\Z")
 BYTE_RANGE = re.compile(r"bytes=(\d*)-(\d*)\Z")
-RECORDING_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+CHUNK_BYTES = 256 * 1024
+MAX_INSTRUCTION_BODY = 4096
+CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; "
+                           "media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+                           "frame-ancestors 'none'")
+NOT_FOUND = "Replay resource not found"
 
 
-def recording(data):
-    """Validate a recording directory -> (name, manifest bytes tagged with "recording", {url: (path, type, root)})."""
-    root = data.resolve(strict=True)
-    name = root.name
-    if not RECORDING_NAME.fullmatch(name):
-        raise ValueError(f"recording directory name must match {RECORDING_NAME.pattern}: {name}")
-    manifest_path = root / "manifest.json"
-    if not manifest_path.resolve(strict=True).is_relative_to(root):
-        raise ValueError("manifest.json must stay inside the selected data directory")
-    manifest = json.loads(manifest_path.read_bytes())
-    if manifest.get("format") != "sim-city-replay-v3":
-        raise ValueError("expected a sim-city-replay-v3 manifest")
-    environments = manifest.get("environments")
-    if not isinstance(environments, list) or not environments:
-        raise ValueError("manifest contains no recorded environments")
-    files = {}
-    kinds = [("video", VIDEO_NAME, "video/mp4"), ("goal", GOAL_FILE, "image/png")]
-    # Non-visual policies (privileged state, hint-only) have no encoder output.
-    if manifest.get("encoder_map") is not None:
-        kinds.append(("encoder_map", MAP_NAME, "application/octet-stream"))
-    if manifest.get("saliency") is not None:
-        kinds.append(("saliency", SALIENCY_NAME, "application/octet-stream"))
-    if manifest.get("memory_map") is not None:
-        kinds.append(("memory_map", MEMORY_NAME, "application/octet-stream"))
-    for environment in environments:
-        for key, pattern, content_type in kinds:
-            file_name = environment.get(key)
-            if not isinstance(file_name, str) or not pattern.fullmatch(file_name):
-                raise ValueError(f"invalid replay {key} filename: {file_name!r}")
-            path = (root / file_name).resolve(strict=True)
-            if not path.is_relative_to(root) or not path.is_file():
-                raise ValueError(f"{key} must be a file inside the selected data directory: {file_name}")
-            if path.stat().st_size == 0:
-                raise ValueError(f"{key} is empty: {file_name}")
-            # Per-recording URLs: a page holding an older manifest can never fetch another recording's clip.
-            files[f"/replay/{name}/{file_name}"] = (root / file_name, content_type, root)
-    if not files:
-        raise ValueError("manifest lists no replay files")
-    manifest["recording"] = name
-    return name, json.dumps(manifest).encode("utf-8"), files
+def byte_span(range_headers, size):
+    """Resolve Range header values against a size-byte file -> (status, start, end), end inclusive.
+
+    Raises ValueError for a malformed or unsatisfiable range; the caller answers those with 416.
+    """
+    if not range_headers:
+        return 200, 0, size - 1
+    match = BYTE_RANGE.fullmatch(range_headers[0].strip()) if len(range_headers) == 1 else None
+    if match is None or not any(match.groups()) or size == 0:
+        raise ValueError("invalid byte range")
+    first, last = match.groups()
+    if first:
+        start = int(first)
+        end = min(int(last), size - 1) if last else size - 1
+        if start >= size or end < start:
+            raise ValueError("unsatisfiable byte range")
+        return 206, start, end
+    suffix = int(last)
+    if suffix == 0:
+        raise ValueError("empty suffix")
+    return 206, max(0, size - suffix), size - 1
+
+
+def request_path(target):
+    """Decode the path of a request target; raises ValueError for absolute URLs or dot segments."""
+    parsed = urlsplit(target)
+    path = unquote(parsed.path, errors="strict")
+    if parsed.scheme or parsed.netloc or "\\" in path or "\x00" in path:
+        raise ValueError("invalid path")
+    if any(part in (".", "..") for part in path.split("/")):
+        raise ValueError("invalid path")
+    return path
 
 
 class ReplayServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, loaded, live=None):
+    def __init__(self, address, recording, live=None):
         self.lock = threading.Lock()
-        self.current = loaded[:2]
-        self.files = dict(loaded[2])
+        self.recording = recording
+        self.files = dict(recording.files)
         self.live = live
         self.status = {"live": live is not None, "state": "idle"}
         super().__init__(address, ReplayHandler)
 
-    def install(self, loaded):
+    def install(self, recording):
         """Serve a new recording as current; earlier recordings stay reachable under their own URLs."""
         with self.lock:
-            self.current = loaded[:2]
-            self.files.update(loaded[2])
+            self.recording = recording
+            self.files.update(recording.files)
 
     def report(self, **fields):
         with self.lock:
             self.status = {"live": True, **fields}
 
-
-REPO = Path(__file__).resolve().parents[2]
-PYTHON = REPO / ".venv/bin/python"
-INSTRUCTION_LIMIT = 300
-# Pipeline states during which a new instruction is refused.
-WORKING = ("framing", "grounding", "flying")
-
-
-def tail(text, lines=6):
-    return "\n".join(text.strip().splitlines()[-lines:])
-
-
-def sim_python(script, *args, timeout):
-    """Run a repo script with the venv inside the sim nix shell (CUDA, libstdc++, Vulkan)."""
-    result = subprocess.run(["nix", "develop", "path:sim", "--command", str(PYTHON), str(REPO / script), *args],
-                            cwd=REPO, capture_output=True, text=True, timeout=timeout)
-    if result.returncode != 0:
-        raise RuntimeError(f"{Path(script).name} failed: " + tail(result.stderr or result.stdout))
-    return result.stdout
-
-
-def run_instruction(server, instruction):
-    """Start frames -> Gemma boxes -> grounded policy recording -> swap. Runs on a worker thread."""
-    live = server.live
-    try:
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        work, out = live["out"] / f"{stamp}-ground", live["out"] / stamp
-        # Fresh scenes per instruction; repeating an instruction must not replay the same episodes.
-        seed = int.from_bytes(os.urandom(7), "little")
-        server.report(state="framing", instruction=instruction)
-        sim_python("sim/python/gemma_goal.py", "frames", "--out", str(work), "--num-envs", str(live["num_envs"]),
-                   "--seed", str(seed), timeout=900)
-        server.report(state="grounding", instruction=instruction)
-        sim_python("sim/python/gemma_goal.py", "ground", "--out", str(work), "--instruction", instruction,
-                   "--model", live["model"], timeout=1800)
-        grounded = json.loads((work / "boxes.json").read_text())
-        if grounded["matched"] == 0:
-            raise RuntimeError(f"Gemma's boxes for \"{instruction}\" matched no city object in "
-                               f"{grounded['num_envs']} start views ({grounded['found']} boxed)")
-        server.report(state="flying", instruction=instruction, found=grounded["found"], matched=grounded["matched"])
-        sim_python("sim/python/replay.py", "--checkpoint", str(live["checkpoint"]), "--out", str(out),
-                   "--num-envs", str(live["num_envs"]), "--split", "test", "--goal-boxes", str(work / "boxes.json"),
-                   timeout=1800)
-        loaded = recording(out)
-        server.install(loaded)
-        server.report(state="done", instruction=instruction, found=grounded["found"], matched=grounded["matched"],
-                      recording=loaded[0], episodes=len(json.loads(loaded[1])["environments"]))
-    except Exception as error:  # Reported to the page; the previous recording stays served.
-        server.report(state="error", instruction=instruction, message=str(error))
+    def try_begin(self, instruction):
+        """Claim the pipeline for instruction; False if another instruction is still working."""
+        with self.lock:
+            if self.status["state"] in WORKING:
+                return False
+            self.status = {"live": True, "state": "framing", "instruction": instruction}
+            return True
 
 
 class ReplayHandler(BaseHTTPRequestHandler):
@@ -162,34 +113,122 @@ class ReplayHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.serve(head=False)
 
+    def do_POST(self):
+        if urlsplit(self.path).path != "/api/instruct" or self.server.live is None:
+            self.fail(404, NOT_FOUND)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_INSTRUCTION_BODY:
+                raise ValueError("body length out of range")
+            instruction = parse_instruction(self.rfile.read(length))
+        except (ValueError, KeyError, TypeError):
+            self.fail(400, INSTRUCTION_ERROR)
+            return
+        if not self.server.try_begin(instruction):
+            self.json_reply(409, {"error": "an instruction is already running"})
+            return
+        worker = threading.Thread(target=run_instruction,
+                                  args=(self.server.live, instruction, self.server.report, self.server.install),
+                                  daemon=True)
+        worker.start()
+        self.json_reply(202, {"state": "framing", "instruction": instruction})
+
+    def serve(self, head):
+        try:
+            path = request_path(self.path)
+        except ValueError:
+            self.fail(400, "Invalid request path", head)
+            return
+        if path == "/api/status":
+            self.send_status(head)
+        elif path == "/replay/manifest.json":
+            self.send_manifest(head)
+        elif path in UI_FILES:
+            name, content_type = UI_FILES[path]
+            self.send_file(ServedFile(UI_ROOT / name, content_type, UI_ROOT), head)
+        else:
+            with self.server.lock:
+                served = self.server.files.get(path)
+            if served is None:
+                self.fail(404, NOT_FOUND, head)
+            else:
+                self.send_file(served, head)
+
+    def send_status(self, head):
+        if head:
+            # HEAD answers with the headers only and no body length, unlike GET.
+            self.headers_for(200, 0, "application/json; charset=utf-8")
+            return
+        with self.server.lock:
+            status = {**self.server.status, "current": self.server.recording.name}
+        self.json_reply(200, status)
+
+    def send_manifest(self, head):
+        with self.server.lock:
+            body = self.server.recording.manifest
+        self.headers_for(200, len(body), "application/json; charset=utf-8")
+        if not head:
+            self.wfile.write(body)
+
+    def send_file(self, served, head):
+        try:
+            resolved = served.path.resolve(strict=True)
+        except (OSError, ValueError):
+            self.fail(404, "Replay resource unavailable", head)
+            return
+        if not resolved.is_relative_to(served.root):
+            self.fail(404, NOT_FOUND, head)
+            return
+        try:
+            stream = resolved.open("rb")
+        except OSError:
+            self.fail(404, "Replay resource unavailable", head)
+            return
+        with stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                self.fail(404, NOT_FOUND, head)
+                return
+            self.send_bytes(stream, info.st_size, served.content_type, head)
+
+    def send_bytes(self, stream, size, content_type, head):
+        try:
+            status, start, end = byte_span(self.headers.get_all("Range", []), size)
+        except ValueError:
+            self.fail(416, "Requested byte range is not satisfiable", head, f"bytes */{size}")
+            return
+        length = max(0, end - start + 1)
+        content_range = f"bytes {start}-{end}/{size}" if status == 206 else None
+        self.headers_for(status, length, content_type, content_range)
+        if head:
+            return
+        stream.seek(start)
+        self.copy(stream, length)
+
+    def copy(self, stream, length):
+        remaining = length
+        try:
+            while remaining:
+                block = stream.read(min(CHUNK_BYTES, remaining))
+                if not block:
+                    self.close_connection = True
+                    break
+                self.wfile.write(block)
+                remaining -= len(block)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Browsers cancel previous ranges when the user seeks.
+
     def json_reply(self, status, payload):
         body = (json.dumps(payload) + "\n").encode("utf-8")
         self.headers_for(status, len(body), "application/json; charset=utf-8")
         self.wfile.write(body)
 
-    def do_POST(self):
-        if urlsplit(self.path).path != "/api/instruct" or self.server.live is None:
-            self.fail(404, "Replay resource not found")
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 4096:
-                raise ValueError
-            instruction = str(json.loads(self.rfile.read(length))["instruction"]).strip()
-            if not 0 < len(instruction) <= INSTRUCTION_LIMIT:
-                raise ValueError
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
-            self.fail(400, f"Expected JSON {{\"instruction\": text of 1-{INSTRUCTION_LIMIT} characters}}")
-            return
-        with self.server.lock:
-            busy = self.server.status["state"] in WORKING
-            if not busy:
-                self.server.status = {"live": True, "state": "framing", "instruction": instruction}
-        if busy:
-            self.json_reply(409, {"error": "an instruction is already running"})
-            return
-        threading.Thread(target=run_instruction, args=(self.server, instruction), daemon=True).start()
-        self.json_reply(202, {"state": "framing", "instruction": instruction})
+    def fail(self, status, message, head=False, content_range=None):
+        body = (message + "\n").encode("utf-8")
+        self.headers_for(status, len(body), "text/plain; charset=utf-8", content_range)
+        if not head:
+            self.wfile.write(body)
 
     def headers_for(self, status, length, content_type, content_range=None):
         self.send_response(status)
@@ -198,113 +237,12 @@ class ReplayHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         self.send_header("Cache-Control", "no-store")
         if content_range is not None:
             self.send_header("Content-Range", content_range)
         self.send_header("Accept-Ranges", "bytes")
         self.end_headers()
-
-    def fail(self, status, message, head=False, content_range=None):
-        body = (message + "\n").encode("utf-8")
-        self.headers_for(status, len(body), "text/plain; charset=utf-8", content_range)
-        if not head:
-            self.wfile.write(body)
-
-    def serve(self, head):
-        try:
-            parsed = urlsplit(self.path)
-            path = unquote(parsed.path, errors="strict")
-            if parsed.scheme or parsed.netloc or "\\" in path or "\x00" in path:
-                raise ValueError("invalid path")
-            if any(part in (".", "..") for part in path.split("/")):
-                raise ValueError("invalid path")
-        except (ValueError, UnicodeError):
-            self.fail(400, "Invalid request path", head)
-            return
-
-        if path == "/api/status":
-            with self.server.lock:
-                status = {**self.server.status, "current": self.server.current[0]}
-            if head:
-                self.headers_for(200, 0, "application/json; charset=utf-8")
-            else:
-                self.json_reply(200, status)
-            return
-        if path == "/replay/manifest.json":
-            with self.server.lock:
-                body = self.server.current[1]
-            self.headers_for(200, len(body), "application/json; charset=utf-8")
-            if not head:
-                self.wfile.write(body)
-            return
-        if path in UI_FILES:
-            name, content_type = UI_FILES[path]
-            file_path = UI_ROOT / name
-            root = UI_ROOT
-        else:
-            with self.server.lock:
-                entry = self.server.files.get(path)
-            if entry is None:
-                self.fail(404, "Replay resource not found", head)
-                return
-            file_path, content_type, root = entry
-
-        try:
-            resolved = file_path.resolve(strict=True)
-            if not resolved.is_relative_to(root):
-                self.fail(404, "Replay resource not found", head)
-                return
-            stream = resolved.open("rb")
-        except (OSError, ValueError):
-            self.fail(404, "Replay resource unavailable", head)
-            return
-        with stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                self.fail(404, "Replay resource not found", head)
-                return
-            size = info.st_size
-            start, end = 0, size - 1
-            status = 200
-            ranges = self.headers.get_all("Range", [])
-            if ranges:
-                match = BYTE_RANGE.fullmatch(ranges[0].strip()) if len(ranges) == 1 else None
-                try:
-                    if match is None or not any(match.groups()) or size == 0:
-                        raise ValueError("invalid byte range")
-                    first, last = match.groups()
-                    if first:
-                        start = int(first)
-                        end = min(int(last), size - 1) if last else size - 1
-                        if start >= size or end < start:
-                            raise ValueError("unsatisfiable byte range")
-                    else:
-                        suffix = int(last)
-                        if suffix == 0:
-                            raise ValueError("empty suffix")
-                        start = max(0, size - suffix)
-                    status = 206
-                except ValueError:
-                    self.fail(416, "Requested byte range is not satisfiable", head, f"bytes */{size}")
-                    return
-            length = max(0, end - start + 1)
-            content_range = f"bytes {start}-{end}/{size}" if status == 206 else None
-            self.headers_for(status, length, content_type, content_range)
-            if head:
-                return
-            stream.seek(start)
-            remaining = length
-            try:
-                while remaining:
-                    block = stream.read(min(256 * 1024, remaining))
-                    if not block:
-                        self.close_connection = True
-                        break
-                    self.wfile.write(block)
-                    remaining -= len(block)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # Browsers cancel previous ranges when the user seeks.
 
 
 def main():
@@ -323,16 +261,15 @@ def main():
         if not args.checkpoint.is_file():
             parser.exit(1, "Replay server: --live needs a trained --checkpoint\n")
         args.live_out.mkdir(parents=True, exist_ok=True)
-        live = {"checkpoint": args.checkpoint.resolve(), "out": args.live_out.resolve(),
-                "model": args.model, "num_envs": args.live_envs}
+        live = LiveConfig(checkpoint=args.checkpoint.resolve(), out=args.live_out.resolve(),
+                          model=args.model, num_envs=args.live_envs)
     try:
-        loaded = recording(args.data)
-        server = ReplayServer((args.host, args.port), loaded, live)
+        recording = load_recording(args.data)
+        server = ReplayServer((args.host, args.port), recording, live)
     except (OSError, ValueError, TypeError, KeyError) as error:
         parser.exit(1, f"Replay server: {error}\n")
     print(f"City replay: http://{args.host}:{args.port}/", flush=True)
-    count = len(json.loads(loaded[1])["environments"])
-    print(f"Serving recording {loaded[0]}: {count} environments ({len(loaded[2])} files)", flush=True)
+    print(f"Serving recording {recording.name}: {recording.episode_count} environments ({len(recording.files)} files)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
