@@ -17,19 +17,31 @@ MODES = ("visual", "state", "hint", "waypoint")
 SALIENCY_RANK = 64               # low-rank goal x token interaction
 VALUE = 64                       # saliency-pooled token projection
 GLOBAL_POOL = (2, 3)
+GLOBAL_TOKENS = 1 + GLOBAL_POOL[0] * GLOBAL_POOL[1]   # CLS + pooled patch grid
 GLOBAL = 128                     # projected CLS + 2x3 pooled patch tokens
 HIDDEN = 256
 INITIAL_LOG_STD = -0.5
-# expected NDC (2), peak patch logit (1), P(in view) (1), pooled value, global projection
-VISUAL_WIDTH = 2 + 1 + 1 + VALUE + GLOBAL   # 196
+HIDDEN_GAIN = math.sqrt(2)     # orthogonal gain for hidden layers
+OUTPUT_GAIN = 0.01             # small gain for policy-mean and absence heads
+VALUE_GAIN = 1.0               # critic output
+MATCH_EVIDENCE_WIDTH = 2       # best and mean soft-max match per goal (PatchMatchSaliency)
+ATTENTION_SUMMARY_WIDTH = 2 + 1 + 1   # expected NDC (2), peak patch logit (1), P(in view) (1)
+VISUAL_WIDTH = ATTENTION_SUMMARY_WIDTH + VALUE + GLOBAL   # 196
 MEMORY_FEATURES = 64            # encoded spatial-memory crop (plus the candidate lanes)
 TEACHER_TARGET_WIDTH = 4        # privileged lanes 0-3: true target offset (body frame) / 32, box distance / 32
 # Policy commands: fly to the goal crop and hold, or explore (see memory.py / ppo.py).
 COMMANDS = ("goal", "explore")
 GOAL_COMMAND, EXPLORE_COMMAND = 0, 1
-# Privileged lanes used by the auxiliary localization target: anchor visibility, anchor NDC,
-# and the target box's screen bounds [x_min, y_min, x_max, y_max] (NDC, y up).
-VISIBLE_LANE, NDC_LANES, BOX_LANES = 14, slice(18, 20), slice(25, 29)
+# Privileged lanes for the auxiliary localization target: anchor visibility, anchor NDC x/y, and the
+# target box's screen bounds [x_min, y_min, x_max, y_max] (NDC, y up).
+VISIBLE_LANE = 14
+ANCHOR_NDC_X_LANE, ANCHOR_NDC_Y_LANE = 18, 19
+NDC_LANES = slice(ANCHOR_NDC_X_LANE, ANCHOR_NDC_Y_LANE + 1)
+BOX_LANES = slice(25, 29)
+# Body-frame target offset (privileged lanes 0-2, metres / 32) decoded by the memory probe.
+TARGET_OFFSET_WIDTH = 3
+TARGET_OFFSET_LANES = slice(0, TARGET_OFFSET_WIDTH)
+TARGET_OFFSET_CLIP = 3.0
 
 
 @functools.cache
@@ -72,10 +84,10 @@ class TargetSaliency(nn.Module):
         self.goal_rank = nn.Linear(goal_dim, SALIENCY_RANK, bias=False)
         nn.init.normal_(self.token_rank.weight, std=0.02)
         nn.init.normal_(self.goal_rank.weight, std=0.02)
-        self.absent = nn.Sequential(_orthogonal(nn.Linear(token_dim + goal_dim, HIDDEN), math.sqrt(2)), nn.Tanh(),
-                                    _orthogonal(nn.Linear(HIDDEN, 1), 0.01))
-        self.value = _orthogonal(nn.Linear(token_dim, VALUE), math.sqrt(2))
-        self.global_projection = _orthogonal(nn.Linear(7 * token_dim, GLOBAL), math.sqrt(2))
+        self.absent = nn.Sequential(_orthogonal(nn.Linear(token_dim + goal_dim, HIDDEN), HIDDEN_GAIN), nn.Tanh(),
+                                    _orthogonal(nn.Linear(HIDDEN, 1), OUTPUT_GAIN))
+        self.value = _orthogonal(nn.Linear(token_dim, VALUE), HIDDEN_GAIN)
+        self.global_projection = _orthogonal(nn.Linear(GLOBAL_TOKENS * token_dim, GLOBAL), HIDDEN_GAIN)
         self.register_buffer("ndc", patch_centres(grid_h, grid_w, torch.device("cpu")).clone(), persistent=False)
 
     def scores(self, goal, cls, tokens):
@@ -128,8 +140,8 @@ class PatchMatchSaliency(TargetSaliency):
         super().__init__(token_dim, 2 * token_dim, grid_h, grid_w)
         del self.goal_rank
         self.log_scale = nn.Parameter(torch.tensor(math.log(10.0)))
-        self.absent = nn.Sequential(_orthogonal(nn.Linear(2 * token_dim + 2, HIDDEN), math.sqrt(2)), nn.Tanh(),
-                                    _orthogonal(nn.Linear(HIDDEN, 1), 0.01))
+        self.absent = nn.Sequential(_orthogonal(nn.Linear(2 * token_dim + MATCH_EVIDENCE_WIDTH, HIDDEN), HIDDEN_GAIN),
+                                    nn.Tanh(), _orthogonal(nn.Linear(HIDDEN, 1), OUTPUT_GAIN))
 
     def scores(self, goal, cls, tokens):
         goal = goal.reshape(goal.shape[0], -1, tokens.shape[-1])   # flat policy goal -> [n, 1+K, D]
@@ -152,8 +164,8 @@ def saliency_targets(privileged, grid_h, grid_w):
     box = privileged[..., BOX_LANES]
     x, y = centres[:, 0], centres[:, 1]
     inside = ((x >= box[:, 0:1]) & (x <= box[:, 2:3]) & (y >= box[:, 1:2]) & (y <= box[:, 3:4]))
-    column = ((privileged[..., 18] + 1) / 2 * grid_w).floor().clamp(0, grid_w - 1)
-    row = ((1 - privileged[..., 19]) / 2 * grid_h).floor().clamp(0, grid_h - 1)
+    column = ((privileged[..., ANCHOR_NDC_X_LANE] + 1) / 2 * grid_w).floor().clamp(0, grid_w - 1)
+    row = ((1 - privileged[..., ANCHOR_NDC_Y_LANE]) / 2 * grid_h).floor().clamp(0, grid_h - 1)
     anchor = F.one_hot((row * grid_w + column).long(), grid_h * grid_w).bool()
     on_target = (inside | anchor) & visible.unsqueeze(-1)
     mass = on_target.float() / on_target.sum(-1, keepdim=True).clamp_min(1)
@@ -185,6 +197,20 @@ class MemoryEncoder(nn.Module):
 
     def forward(self, ego, candidate):
         return torch.cat((torch.tanh(self.projection(self.conv(ego.float()).flatten(1))), candidate), dim=-1)
+
+
+def _command_width(commands):
+    """Input columns for the one-hot command (none for a single-command policy)."""
+    return commands if commands > 1 else 0
+
+
+def _actor_width(mode, memory_width, commands, depth_view, teacher_target):
+    """Actor trunk input width. The depth view and teacher target lanes go last, so warm starts from
+    policies without them only gain zero-initialized trailing input columns."""
+    base = {"visual": VISUAL_WIDTH + memory_width + PROPRIO_WIDTH, "state": PRIVILEGED_WIDTH + PROPRIO_WIDTH,
+            "hint": PROPRIO_WIDTH, "waypoint": PROPRIO_WIDTH}[mode]
+    return (base + _command_width(commands) + (VIEW_WIDTH if depth_view else 0)
+            + (TEACHER_TARGET_WIDTH if teacher_target else 0))
 
 
 class ActorCritic(nn.Module):
@@ -241,24 +267,18 @@ class ActorCritic(nn.Module):
             self.memory_encoder = MemoryEncoder(CHANNELS)
             self.memory_vector_width = CANDIDATE_WIDTH + (VIEW_WIDTH if depth_view else 0)
             self.memory_width = MEMORY_FEATURES + CANDIDATE_WIDTH
-            self.memory_probe = nn.Linear(self.memory_width, 3)
-        # The depth view and the teacher's target lanes go last (after the command), so warm starts
-        # from policies without them only gain zero-initialized trailing input columns.
-        width = {"visual": VISUAL_WIDTH + self.memory_width + PROPRIO_WIDTH,
-                 "state": PRIVILEGED_WIDTH + PROPRIO_WIDTH, "hint": PROPRIO_WIDTH,
-                 "waypoint": PROPRIO_WIDTH}[mode] \
-            + (commands if commands > 1 else 0) + (VIEW_WIDTH if depth_view else 0) \
-            + (TEACHER_TARGET_WIDTH if teacher_target else 0)
-        self.trunk = nn.Sequential(_orthogonal(nn.Linear(width, HIDDEN), math.sqrt(2)),
+            self.memory_probe = nn.Linear(self.memory_width, TARGET_OFFSET_WIDTH)
+        width = _actor_width(mode, self.memory_width, commands, depth_view, teacher_target)
+        self.trunk = nn.Sequential(_orthogonal(nn.Linear(width, HIDDEN), HIDDEN_GAIN),
                                    nn.LayerNorm(HIDDEN), nn.Tanh())
         self.recurrent = nn.GRUCell(HIDDEN, HIDDEN)
-        self.mean = _orthogonal(nn.Linear(HIDDEN, action_dim), 0.01)
+        self.mean = _orthogonal(nn.Linear(HIDDEN, action_dim), OUTPUT_GAIN)
         self.log_std = nn.Parameter(torch.full((action_dim,), INITIAL_LOG_STD))
         self.critic = nn.Sequential(
-            _orthogonal(nn.Linear(PRIVILEGED_WIDTH + PROPRIO_WIDTH + (commands if commands > 1 else 0), HIDDEN),
-                        math.sqrt(2)), nn.Tanh(),
-            _orthogonal(nn.Linear(HIDDEN, HIDDEN), math.sqrt(2)), nn.Tanh(),
-            _orthogonal(nn.Linear(HIDDEN, 1), 1.0))
+            _orthogonal(nn.Linear(PRIVILEGED_WIDTH + PROPRIO_WIDTH + _command_width(commands), HIDDEN), HIDDEN_GAIN),
+            nn.Tanh(),
+            _orthogonal(nn.Linear(HIDDEN, HIDDEN), HIDDEN_GAIN), nn.Tanh(),
+            _orthogonal(nn.Linear(HIDDEN, 1), VALUE_GAIN))
 
     @property
     def spatial(self):
@@ -272,16 +292,17 @@ class ActorCritic(nn.Module):
         """Returns (actor inputs, saliency logits or None) so training reuses one saliency pass.
         ``memory`` is (ego crop, memory vector) from memory.observe when the policy has spatial
         memory; ``command`` [n] long (COMMANDS index) when the policy takes more than one command."""
+        logits = None
         if self.mode == "visual":
             features, logits = self.attention(goal, cls, tokens)
             if self.spatial:
                 ego, vector = memory
                 features = torch.cat((features, self.memory_encoder(ego, vector[:, :CANDIDATE_WIDTH])), dim=-1)
-            inputs, logits = torch.cat((features, proprio), dim=-1), logits
+            inputs = torch.cat((features, proprio), dim=-1)
         elif self.mode == "state":
-            inputs, logits = torch.cat((privileged, proprio), dim=-1), None
-        else:
-            inputs, logits = proprio, None
+            inputs = torch.cat((privileged, proprio), dim=-1)
+        elif self.mode in ("hint", "waypoint"):
+            inputs = proprio
         inputs = self.with_command(inputs, command)
         if self.mode == "waypoint":
             inputs = torch.cat((inputs, obstacles), dim=-1)
@@ -306,7 +327,8 @@ class ActorCritic(nn.Module):
         """Auxiliary: decode the target's body-frame offset (privileged lanes 0-2, /32 m) from the
         memory features on ``mask``ed rows (goal commands), so the encoder keeps where the goal was seen."""
         features = inputs[:, VISUAL_WIDTH:VISUAL_WIDTH + self.memory_width]
-        error = F.smooth_l1_loss(self.memory_probe(features), privileged[:, 0:3].clamp(-3, 3), reduction="none")
+        target = privileged[:, TARGET_OFFSET_LANES].clamp(-TARGET_OFFSET_CLIP, TARGET_OFFSET_CLIP)
+        error = F.smooth_l1_loss(self.memory_probe(features), target, reduction="none")
         return (error.mean(-1) * mask).sum() / mask.sum().clamp_min(1)
 
     def value(self, privileged, proprio, command=None):
@@ -321,8 +343,8 @@ class ActorCritic(nn.Module):
         """inputs [L, B, W], hidden [B, H] at sequence start, starts [L, B] -> means [L, B, A]."""
         encoded = self.trunk(inputs)
         outputs = []
-        for step in range(encoded.shape[0]):
-            hidden = self.recurrent(encoded[step], hidden * (1 - starts[step]).unsqueeze(-1))
+        for tick in range(encoded.shape[0]):
+            hidden = self.recurrent(encoded[tick], hidden * (1 - starts[tick]).unsqueeze(-1))
             outputs.append(hidden)
         return self.mean(torch.stack(outputs))
 

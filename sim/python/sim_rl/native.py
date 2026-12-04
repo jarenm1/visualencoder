@@ -28,6 +28,20 @@ HOVER_ACTIONS = {"velocity": (0.0, 0.0, 0.0, 0.0), "rates": (-0.2, 0.0, 0.0, 0.0
 FIELD_COUNT = 20
 PATCH = 16
 DIAGNOSTICS_WIDTH = 28
+# Per-env diagnostics lanes (sim-env metadata "diagnostics" layout).
+TARGET_CLASS_LANE = 14       # target class (layout index)
+LANDED_LANE = 18
+START_LANDED_LANE = 19
+INITIAL_DISTANCE_LANE = 20   # initial box distance (m)
+VELOCITY_LANES = slice(10, 13)
+TARGET_OBJECT_LANE = 27      # target object (layout index)
+# Per-env episode_diagnostics lanes.
+EPISODE_CURRENT_TILES = 0    # surface tiles observed so far
+EPISODE_TERMINAL_TILES = 1   # tiles observed at completion (-1 while running)
+EPISODE_HOLD_LANE = 2       # consecutive hold steps (-1 while running)
+POSITION_SCALE = 32.0       # privileged and hint position lanes store metres / 32
+PRIVILEGED_BOX_DISTANCE_LANE = 3
+PRIVILEGED_HOLD_LANE = 24   # hold progress, steps / hold_steps
 # w_visible, w_partial, w_hidden, p_no_gps (no hint), appearance strength, p_coarse, p_wrong (of hinted)
 CURRICULUM_WIDTH = 7
 PROPRIO_WIDTH = 20
@@ -58,6 +72,72 @@ class _CudaAllocation:
         }
 
 
+def patch_grid(env):
+    """Rows and columns of the PATCH grid over the camera image."""
+    return env.height // PATCH, env.width // PATCH
+
+
+# ctypes signatures of the sim_env C ABI (argtypes, restype), bound once per loaded library.
+_SIGNATURES = {
+    "sim_env_create": ([ct.c_uint32, ct.c_uint64, ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.c_uint32,
+                        ct.c_char_p], ct.c_void_p),
+    "sim_env_metadata": ([ct.c_void_p], ct.c_char_p),
+    "sim_env_reset": ([ct.c_void_p, ct.c_uint64], ct.c_int32),
+    "sim_env_step": ([ct.c_void_p, ct.c_void_p], ct.c_int32),
+    "sim_env_buffer": ([ct.c_void_p, ct.c_int32], ct.c_uint64),
+    "sim_env_stream": ([ct.c_void_p], ct.c_uint64),
+    "sim_env_render_goals": ([ct.c_void_p, ct.c_uint32], ct.c_int32),
+    "sim_env_retarget": ([ct.c_void_p, ct.c_void_p], ct.c_int32),
+    "sim_env_occupancy": ([ct.c_void_p, ct.c_float, ct.c_float, ct.c_float, ct.c_float, ct.c_uint32,
+                           ct.c_uint32, ct.c_uint32, ct.c_float, ct.c_void_p], ct.c_int32),
+    "sim_env_set_free_flight": ([ct.c_void_p, ct.c_uint32], ct.c_int32),
+    "sim_env_set_profiling": ([ct.c_void_p, ct.c_uint32], ct.c_int32),
+    "sim_env_profile": ([ct.c_void_p, ct.POINTER(ct.c_double), ct.c_uint32], ct.c_int32),
+    "sim_env_render_stats": ([ct.c_void_p, ct.POINTER(ct.c_double), ct.c_uint32], ct.c_int32),
+    "sim_env_create_with_options": ([ct.c_uint32, ct.c_uint64, ct.c_uint32, ct.c_uint32,
+        ct.c_uint32, ct.c_uint32, ct.c_char_p, ct.c_float, ct.c_float, ct.c_uint32], ct.c_void_p),
+    "sim_env_destroy": ([ct.c_void_p], None),
+    "sim_env_error": ([], ct.c_char_p),
+}
+
+
+def _declare_functions(lib):
+    for name, (args, result) in _SIGNATURES.items():
+        try:
+            function = getattr(lib, name)
+        except AttributeError as error:
+            raise RuntimeError(f"city navigation requires sim_env ABI v{ABI_VERSION} symbol {name}") from error
+        function.argtypes, function.restype = args, result
+
+
+def field_specifications(n, width, height):
+    """(shape, dtype) of native fields 0..FIELD_COUNT-1 for n environments at width x height."""
+    image_shape = (n, 3, height, width)
+    patches = (height // PATCH) * (width // PATCH)
+    return [
+        (image_shape, "<f4"),                  # 0 obs
+        ((n, PROPRIO_WIDTH), "<f4"),           # 1 proprio
+        ((n,), "<f4"),                         # 2 reward
+        ((n,), "<f4"),                         # 3 done
+        ((n,), "<f4"),                         # 4 success
+        ((n, PRIVILEGED_WIDTH), "<f4"),        # 5 privileged
+        ((n,), "<f4"),                         # 6 collision
+        ((n,), "<u8"),                         # 7 episode counters
+        ((n, DIAGNOSTICS_WIDTH), "<f4"),       # 8 diagnostics
+        ((n,), "<i4"),                         # 9 catalog index
+        (image_shape, "<f4"),                  # 10 goal views
+        ((CURRICULUM_WIDTH,), "<f4"),          # 11 curriculum lanes (writable)
+        ((n,), "<f4"),                         # 12 ended bucket, -1 if not done
+        ((n,), "<f4"),                         # 13 out_of_bounds
+        ((n,), "<f4"),                         # 14 ended hint mode (HINT_MODES index), -1 if not done
+        ((n, 4), "<f4"),                       # 15 goal crops
+        ((n, 3), "<f4"),                       # 16 episode diagnostics, never actor input
+        ((n, patches), "<f4"),                 # 17 patch depth (label)
+        ((n, patches), "<i4"),                 # 18 patch object (label)
+        ((n,), "<i4"),                         # 19 next catalog (writable reset override)
+    ]
+
+
 class CudaEnv:
     """All methods that enqueue work must run inside ``with env.execution()``.
 
@@ -81,33 +161,7 @@ class CudaEnv:
         self.library = Path(library).resolve(strict=True)
         self.city_path = Path(city_path).resolve(strict=True)
         self.lib = ct.CDLL(str(self.library))
-        declarations = {
-            "sim_env_create": ([ct.c_uint32, ct.c_uint64, ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.c_uint32,
-                                ct.c_char_p], ct.c_void_p),
-            "sim_env_metadata": ([ct.c_void_p], ct.c_char_p),
-            "sim_env_reset": ([ct.c_void_p, ct.c_uint64], ct.c_int32),
-            "sim_env_step": ([ct.c_void_p, ct.c_void_p], ct.c_int32),
-            "sim_env_buffer": ([ct.c_void_p, ct.c_int32], ct.c_uint64),
-            "sim_env_stream": ([ct.c_void_p], ct.c_uint64),
-            "sim_env_render_goals": ([ct.c_void_p, ct.c_uint32], ct.c_int32),
-            "sim_env_retarget": ([ct.c_void_p, ct.c_void_p], ct.c_int32),
-            "sim_env_occupancy": ([ct.c_void_p, ct.c_float, ct.c_float, ct.c_float, ct.c_float, ct.c_uint32,
-                                   ct.c_uint32, ct.c_uint32, ct.c_float, ct.c_void_p], ct.c_int32),
-            "sim_env_set_free_flight": ([ct.c_void_p, ct.c_uint32], ct.c_int32),
-            "sim_env_set_profiling": ([ct.c_void_p, ct.c_uint32], ct.c_int32),
-            "sim_env_profile": ([ct.c_void_p, ct.POINTER(ct.c_double), ct.c_uint32], ct.c_int32),
-            "sim_env_render_stats": ([ct.c_void_p, ct.POINTER(ct.c_double), ct.c_uint32], ct.c_int32),
-            "sim_env_create_with_options": ([ct.c_uint32, ct.c_uint64, ct.c_uint32, ct.c_uint32,
-                ct.c_uint32, ct.c_uint32, ct.c_char_p, ct.c_float, ct.c_float, ct.c_uint32], ct.c_void_p),
-            "sim_env_destroy": ([ct.c_void_p], None),
-            "sim_env_error": ([], ct.c_char_p),
-        }
-        for name, (args, result) in declarations.items():
-            try:
-                function = getattr(self.lib, name)
-            except AttributeError as error:
-                raise RuntimeError(f"city navigation requires sim_env ABI v{ABI_VERSION} symbol {name}") from error
-            function.argtypes, function.restype = args, result
+        _declare_functions(self.lib)
         create_args = (n, seed, width, height, style, CONTROL_MODES[control_mode], os.fsencode(self.city_path))
         if start_distance is None and catalog_size is None:
             self.handle = self.lib.sim_env_create(*create_args)
@@ -118,79 +172,9 @@ class CudaEnv:
             raise RuntimeError(self.error())
         self._owners, self.tensors = [], []
         try:
-            raw_metadata = self.lib.sim_env_metadata(self.handle)
-            if not raw_metadata:
-                raise RuntimeError(f"native city metadata unavailable: {self.error()}")
-            self.metadata = json.loads(raw_metadata.decode("utf-8"))
-            if self.metadata.get("abi_version") != ABI_VERSION or self.metadata.get("task") != TASK:
-                raise ValueError(f"city navigation requires sim_env ABI v{ABI_VERSION} task {TASK}; "
-                                 "older libraries are incompatible")
-            missing = [key for key in REQUIRED_METADATA if key not in self.metadata]
-            if missing:
-                raise ValueError(f"incomplete native city metadata: {missing}")
-            if self.metadata["control_mode"] != control_mode:
-                raise ValueError(f"native control_mode {self.metadata['control_mode']!r} != {control_mode!r}")
-            self.action_dim = int(self.metadata["action_dim"])
-            self.horizon = int(self.metadata["horizon"])
-            self.control_hz = int(self.metadata["control_hz"])
-            self.catalog_size = int(self.metadata["catalog_size"])
-            self.city_fingerprints = (self.metadata["city_fingerprint"],)
-            self.target_classes = tuple(self.metadata["target_classes"])
-            self.layout_classes = tuple(self.metadata["city"]["classes"])
-            self.action_names = tuple(self.metadata["action_names"])
-            self.action_scales = tuple(float(value) for value in self.metadata["action_scales"])
-            if (self.action_dim, self.horizon, self.control_hz) != (ACTION_DIM, HORIZON, CONTROL_HZ):
-                raise ValueError(f"unsupported {TASK} action/horizon/control contract")
-            if len(self.action_names) != ACTION_DIM or len(self.action_scales) != ACTION_DIM:
-                raise ValueError("native metadata must name and scale exactly four control channels")
-            # Location and split-specific content (city, district, catalog, field shapes) are
-            # excluded; dynamics, sensors, reward, camera, appearance, control mode and every
-            # other rule must match checkpoints exactly.
-            self.task_contract = {key: value for key, value in self.metadata.items()
-                                  if key not in SPLIT_SPECIFIC_METADATA}
-            pointer = self.lib.sim_env_stream(self.handle)
-            if not pointer:
-                raise RuntimeError(self.error())
-            self.stream = torch.cuda.ExternalStream(pointer, device=self.device)
-            # Native creation/reset and torch module transfers are initialization,
-            # never part of the collection range or its zero-staging claim.
-            self.stream.synchronize()
-            image_shape = (n, 3, height, width)
-            patches = (height // PATCH) * (width // PATCH)
-            specifications = [
-                (image_shape, "<f4"),                  # 0 obs
-                ((n, PROPRIO_WIDTH), "<f4"),           # 1 proprio
-                ((n,), "<f4"),                         # 2 reward
-                ((n,), "<f4"),                         # 3 done
-                ((n,), "<f4"),                         # 4 success
-                ((n, PRIVILEGED_WIDTH), "<f4"),        # 5 privileged
-                ((n,), "<f4"),                         # 6 collision
-                ((n,), "<u8"),                         # 7 episode counters
-                ((n, DIAGNOSTICS_WIDTH), "<f4"),       # 8 diagnostics
-                ((n,), "<i4"),                         # 9 catalog index
-                (image_shape, "<f4"),                  # 10 goal views
-                ((CURRICULUM_WIDTH,), "<f4"),          # 11 curriculum lanes (writable)
-                ((n,), "<f4"),                         # 12 ended bucket, -1 if not done
-                ((n,), "<f4"),                         # 13 out_of_bounds
-                ((n,), "<f4"),                         # 14 ended hint mode (HINT_MODES index), -1 if not done
-                ((n, 4), "<f4"),                       # 15 goal crops
-                ((n, 3), "<f4"),                       # 16 episode diagnostics, never actor input
-                ((n, patches), "<f4"),                 # 17 patch depth (label)
-                ((n, patches), "<i4"),                 # 18 patch object (label)
-                ((n,), "<i4"),                         # 19 next catalog (writable reset override)
-            ]
-            with self.execution():
-                for field, (shape, typestr) in enumerate(specifications):
-                    address = self.lib.sim_env_buffer(self.handle, field)
-                    if not address:
-                        raise RuntimeError(f"field {field}: {self.error()}")
-                    owner = _CudaAllocation(self, address, shape, typestr)
-                    view = torch.as_tensor(owner, device=self.device)
-                    if view.data_ptr() != address:
-                        raise RuntimeError("CUDA array import unexpectedly copied native memory")
-                    view._sim_env_owner = owner
-                    self._owners.append(owner)
-                    self.tensors.append(view)
+            self._load_metadata(control_mode)
+            self._bind_stream()
+            self._import_fields(field_specifications(n, width, height))
             (self.obs, self.proprio, self.reward, self.done, self.success, self.privileged,
              self.collision, self.episode_counts, self.diagnostics, self.catalog_index, self.goal_views,
              self.curriculum, self.ended_bucket, self.out_of_bounds, self.ended_hint, self.goal_crops,
@@ -198,6 +182,61 @@ class CudaEnv:
         except BaseException:
             self.close()
             raise
+
+    def _load_metadata(self, control_mode):
+        raw_metadata = self.lib.sim_env_metadata(self.handle)
+        if not raw_metadata:
+            raise RuntimeError(f"native city metadata unavailable: {self.error()}")
+        self.metadata = json.loads(raw_metadata.decode("utf-8"))
+        if self.metadata.get("abi_version") != ABI_VERSION or self.metadata.get("task") != TASK:
+            raise ValueError(f"city navigation requires sim_env ABI v{ABI_VERSION} task {TASK}; "
+                             "older libraries are incompatible")
+        missing = [key for key in REQUIRED_METADATA if key not in self.metadata]
+        if missing:
+            raise ValueError(f"incomplete native city metadata: {missing}")
+        if self.metadata["control_mode"] != control_mode:
+            raise ValueError(f"native control_mode {self.metadata['control_mode']!r} != {control_mode!r}")
+        self.action_dim = int(self.metadata["action_dim"])
+        self.horizon = int(self.metadata["horizon"])
+        self.control_hz = int(self.metadata["control_hz"])
+        self.catalog_size = int(self.metadata["catalog_size"])
+        self.city_fingerprints = (self.metadata["city_fingerprint"],)
+        self.target_classes = tuple(self.metadata["target_classes"])
+        self.layout_classes = tuple(self.metadata["city"]["classes"])
+        self.action_names = tuple(self.metadata["action_names"])
+        self.action_scales = tuple(float(value) for value in self.metadata["action_scales"])
+        if (self.action_dim, self.horizon, self.control_hz) != (ACTION_DIM, HORIZON, CONTROL_HZ):
+            raise ValueError(f"unsupported {TASK} action/horizon/control contract")
+        if len(self.action_names) != ACTION_DIM or len(self.action_scales) != ACTION_DIM:
+            raise ValueError("native metadata must name and scale exactly four control channels")
+        # Location and split-specific content (city, district, catalog, field shapes) are
+        # excluded; dynamics, sensors, reward, camera, appearance, control mode and every
+        # other rule must match checkpoints exactly.
+        self.task_contract = {key: value for key, value in self.metadata.items()
+                              if key not in SPLIT_SPECIFIC_METADATA}
+
+    def _bind_stream(self):
+        pointer = self.lib.sim_env_stream(self.handle)
+        if not pointer:
+            raise RuntimeError(self.error())
+        self.stream = torch.cuda.ExternalStream(pointer, device=self.device)
+        # Native creation/reset and torch module transfers are initialization,
+        # never part of the collection range or its zero-staging claim.
+        self.stream.synchronize()
+
+    def _import_fields(self, specifications):
+        with self.execution():
+            for field, (shape, typestr) in enumerate(specifications):
+                address = self.lib.sim_env_buffer(self.handle, field)
+                if not address:
+                    raise RuntimeError(f"field {field}: {self.error()}")
+                owner = _CudaAllocation(self, address, shape, typestr)
+                view = torch.as_tensor(owner, device=self.device)
+                if view.data_ptr() != address:
+                    raise RuntimeError("CUDA array import unexpectedly copied native memory")
+                view._sim_env_owner = owner
+                self._owners.append(owner)
+                self.tensors.append(view)
 
     def error(self):
         message = self.lib.sim_env_error()
