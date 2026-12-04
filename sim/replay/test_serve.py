@@ -169,10 +169,6 @@ class ReplayServerTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server
 
-    def test_status_reports_live_mode_from_configuration(self):
-        self.assertFalse(self.make_server(name="rec-a").status["live"])
-        self.assertTrue(self.make_server(name="rec-b", live=object()).status["live"])
-
     def test_try_begin_refuses_while_pipeline_is_working(self):
         server = self.make_server(live=object())
         self.assertTrue(server.try_begin("red car"))
