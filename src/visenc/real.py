@@ -450,7 +450,7 @@ class _EncoderSession:
                 torch.cuda.empty_cache()
 
 
-def _select_sim_fit_indices(sim_split, max_fit: int) -> np.ndarray:
+def select_sim_fit_indices(sim_split, max_fit: int) -> np.ndarray:
     """Select the historical sim-probe poses: outside [0,245]x[0,245], leading 80% of split."""
     from .probes import DEFAULT_HELDOUT_REGION, in_region
 
@@ -573,7 +573,7 @@ def run(args: argparse.Namespace, *, encoder_factory=None) -> None:
 
     val_label, val_valid = patch_targets(val_frac)
     sim_split = Split(args.sim)
-    sim_fit = _select_sim_fit_indices(sim_split, args.sim_fit)
+    sim_fit = select_sim_fit_indices(sim_split, args.sim_fit)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for index, spec in enumerate(args.encoders, start=len(results)):
