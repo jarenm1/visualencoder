@@ -97,7 +97,7 @@ impl Recording {
     fn validate(&self, directory: &Path, require_raw_video: bool) -> Result<StateColumns> {
         ensure!(self.format == FORMAT, "unsupported replay format {} (expected {FORMAT})", self.format);
         ensure!(self.control_hz.is_finite() && self.control_hz > 0.0, "control_hz must be positive and finite");
-        ensure!(self.frame_width > 0 && self.frame_height > 0 && self.frame_height % 2 == 0,
+        ensure!(self.frame_width > 0 && self.frame_height > 0 && self.frame_height.is_multiple_of(2),
             "frame dimensions must be positive, with even height for yuv420p");
         ensure!(self.frame_width.checked_mul(2) == Some(self.video_width)
             && self.video_height == self.frame_height, "video dimensions must contain exactly two side-by-side views");
