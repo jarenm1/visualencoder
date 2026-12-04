@@ -32,6 +32,8 @@ SUPERSAMPLE = 2
 SHADOW_SIZE = 4096
 SHADOW_EXTENT_M = 320.0  # side of the square shadowed region, centred ahead of the camera
 SHADOW_BIAS_M = 0.15
+PIXELFORMAT_RGBA8 = 7
+PIXELFORMAT_DEPTH_24 = 19
 
 # Texture slots per textured class: (role A, role B, role C) drawn from the Poly Haven pools.
 CLASS_SLOTS = {
@@ -47,10 +49,13 @@ PHOTO_COLOUR = {"ground": (0, 0, 1), "road": (0, 0, 0), "building": (0, 0, 1), "
 # Material map slots used as extra samplers (raylib binds maps[i] to texture unit i). Slots 7-9
 # are bound as cubemaps and slot 11 aliases a vertex-attribute location, so they are avoided.
 DETAIL_SLOTS = (
-    (rl.MATERIAL_MAP_METALNESS, "detailA"), (rl.MATERIAL_MAP_NORMAL, "normalA"),
-    (rl.MATERIAL_MAP_ROUGHNESS, "detailB"), (rl.MATERIAL_MAP_OCCLUSION, "normalB"),
-    (rl.MATERIAL_MAP_EMISSION, "detailC"), (rl.MATERIAL_MAP_HEIGHT, "normalC"),
-)  # fmt: skip
+    (rl.MATERIAL_MAP_METALNESS, "detailA"),
+    (rl.MATERIAL_MAP_NORMAL, "normalA"),
+    (rl.MATERIAL_MAP_ROUGHNESS, "detailB"),
+    (rl.MATERIAL_MAP_OCCLUSION, "normalB"),
+    (rl.MATERIAL_MAP_EMISSION, "detailC"),
+    (rl.MATERIAL_MAP_HEIGHT, "normalC"),
+)
 SHADOW_SLOT = (rl.MATERIAL_MAP_BRDF, "shadowMap")
 N_MATERIAL_CHOICES = sum(len(s) for s in CLASS_SLOTS.values())
 
@@ -93,9 +98,16 @@ class Appearance:
     def canonical() -> "Appearance":
         sun = np.array([0.35, 0.85, 0.4])
         return Appearance(
-            tuple(sun / np.linalg.norm(sun)), (0.85, 0.8, 0.72), (0.42, 0.48, 0.56), (0.28, 0.26, 0.23),
-            (0.55, 0.7, 0.88), 0.002, 1.0, (1.0, 1.0, 1.0), (0,) * N_MATERIAL_CHOICES,
-        )  # fmt: skip
+            sun_dir=tuple(sun / np.linalg.norm(sun)),
+            sun_color=(0.85, 0.8, 0.72),
+            sky_ambient=(0.42, 0.48, 0.56),
+            ground_ambient=(0.28, 0.26, 0.23),
+            sky=(0.55, 0.7, 0.88),
+            fog_density=0.002,
+            exposure=1.0,
+            tint=(1.0, 1.0, 1.0),
+            materials=(0,) * N_MATERIAL_CHOICES,
+        )
 
     @staticmethod
     def random(rng: np.random.Generator, regime: str = "seen") -> "Appearance":
@@ -126,10 +138,17 @@ class Appearance:
         sky = np.clip(rng.uniform([0.25, 0.3, 0.35], [0.95, 0.95, 1.0]) * rng.uniform(0.4, 1.1), 0, 1)
         ambient = rng.uniform(0.15, 0.6)
         return Appearance(
-            sun, tuple(sun_color), tuple(sky * ambient / max(sky.max(), 1e-3) + 0.05), tuple(rng.uniform(0.1, 0.35, 3)),
-            tuple(sky), fog, exposure, tuple(float(t) for t in tint),
-            tuple(int(v) for v in rng.integers(0, 1 << 16, N_MATERIAL_CHOICES)), split,
-        )  # fmt: skip
+            sun_dir=sun,
+            sun_color=tuple(sun_color),
+            sky_ambient=tuple(sky * ambient / max(sky.max(), 1e-3) + 0.05),
+            ground_ambient=tuple(rng.uniform(0.1, 0.35, 3)),
+            sky=tuple(sky),
+            fog_density=fog,
+            exposure=exposure,
+            tint=tuple(float(t) for t in tint),
+            materials=tuple(int(v) for v in rng.integers(0, 1 << 16, N_MATERIAL_CHOICES)),
+            texture_split=split,
+        )
 
 
 class CityLayout:
@@ -151,26 +170,45 @@ class CityLayout:
             p = np.array([rng.uniform(-limit, limit), 2.0 + 43.0 * rng.uniform() ** 2, rng.uniform(-limit, limit)])
             if self.clearance(p) >= margin:
                 return Pose(
-                    p, rng.uniform(-math.pi, math.pi), math.radians(rng.uniform(-60, 15)),
-                    math.radians(float(np.clip(rng.normal(0, 8), -20, 20))), math.radians(rng.uniform(55, 75)),
-                )  # fmt: skip
+                    position=p,
+                    yaw=rng.uniform(-math.pi, math.pi),
+                    pitch=math.radians(rng.uniform(-60, 15)),
+                    roll=math.radians(float(np.clip(rng.normal(0, 8), -20, 20))),
+                    vfov=math.radians(rng.uniform(55, 75)),
+                )
 
 
 STATE_NAMES = ["pos_x", "pos_y", "pos_z", "yaw_sin", "yaw_cos", "pitch", "roll", "vfov", "clearance", "forward_log_depth"]
 # Yaw is kept apart: in a grid city it is mostly visible only through sun/shadow direction, which the
 # appearance randomisation changes, so a probe fit on the canonical view learns a lighting shortcut.
 STATE_GROUPS = {
-    "position": slice(0, 3), "yaw": slice(3, 5), "pitch_roll": slice(5, 7), "intrinsics": slice(7, 8), "clearance": slice(8, 10),
-}  # fmt: skip
+    "position": slice(0, 3),
+    "yaw": slice(3, 5),
+    "pitch_roll": slice(5, 7),
+    "intrinsics": slice(7, 8),
+    "clearance": slice(8, 10),
+}
 # Headline pose score: every dimension except yaw.
 OBSERVABLE_STATE = [n for n in STATE_NAMES if not n.startswith("yaw")]
 
 
 def pose_state(pose: Pose, clearance: float, depth: np.ndarray) -> np.ndarray:
     h, w = depth.shape
-    forward = math.log(float(np.median(depth[h // 2 - h // 16 : h // 2 + h // 16, w // 2 - w // 16 : w // 2 + w // 16])))
+    cy, cx = h // 2, w // 2
+    dy, dx = h // 16, w // 16
+    centre_depth = depth[cy - dy : cy + dy, cx - dx : cx + dx]
+    forward = math.log(float(np.median(centre_depth)))
     return np.array(
-        [*pose.position, math.sin(pose.yaw), math.cos(pose.yaw), pose.pitch, pose.roll, pose.vfov, clearance, forward],
+        [
+            *pose.position,
+            math.sin(pose.yaw),
+            math.cos(pose.yaw),
+            pose.pitch,
+            pose.roll,
+            pose.vfov,
+            clearance,
+            forward,
+        ],
         dtype=np.float32,
     )
 
@@ -195,8 +233,13 @@ class SurfaceTexture:
 
 class CityRenderer:
     def __init__(
-        self, scene_dir: Path, width: int, height: int, textures_dir: Path = Path("assets/polyhaven"),
-        *, presentation: bool = False,
+        self,
+        scene_dir: Path,
+        width: int,
+        height: int,
+        textures_dir: Path = Path("assets/polyhaven"),
+        *,
+        presentation: bool = False,
     ):
         # Preserve the benchmark image distribution; the grade is for qualitative renders only.
         self.presentation = presentation
@@ -209,20 +252,32 @@ class CityRenderer:
         self.rgb_target = rl.load_render_texture(width * SUPERSAMPLE, height * SUPERSAMPLE)
         self.target = rl.load_render_texture(width, height)
         self.shadow = self._load_shadow_target()
+        self.lit, self.semantic, self.depth = self._init_shaders(presentation)
+        self.models = self._load_models(scene_dir, presentation)
+        self.pools = self._load_textures(textures_dir)
+
+    def _init_shaders(self, presentation: bool) -> tuple[object, object, object]:
         vertex = _read_shader("city.vert")
         lit_source = _read_shader("lit.frag")
-        fragment = lit_source.replace("#version 330", "#version 330\n#define PRESENTATION_LIGHT", 1) if presentation else lit_source
-        self.lit = rl.load_shader_from_memory(vertex, fragment)
-        if self.lit.id == rl.rl_get_shader_id_default():
+        fragment = (
+            lit_source.replace("#version 330", "#version 330\n#define PRESENTATION_LIGHT", 1)
+            if presentation
+            else lit_source
+        )
+        lit = rl.load_shader_from_memory(vertex, fragment)
+        if lit.id == rl.rl_get_shader_id_default():
             raise RuntimeError("city lighting shader did not compile")
-        self.semantic = rl.load_shader_from_memory(vertex, _read_shader("semantic.frag"))
-        self.depth = rl.load_shader_from_memory(vertex, _read_shader("depth.frag"))
-        for shader in (self.lit, self.semantic, self.depth):
+        semantic = rl.load_shader_from_memory(vertex, _read_shader("semantic.frag"))
+        depth = rl.load_shader_from_memory(vertex, _read_shader("depth.frag"))
+        for shader in (lit, semantic, depth):
             shader.locs[rl.SHADER_LOC_MATRIX_MODEL] = rl.get_shader_location(shader, "matModel")
             shader.locs[rl.SHADER_LOC_MATRIX_NORMAL] = rl.get_shader_location(shader, "matNormal")
         for slot, name in (*DETAIL_SLOTS, SHADOW_SLOT):
-            self.lit.locs[rl.SHADER_LOC_MAP_DIFFUSE + slot] = rl.get_shader_location(self.lit, name)
-        self.models: dict[int, object] = {}
+            lit.locs[rl.SHADER_LOC_MAP_DIFFUSE + slot] = rl.get_shader_location(lit, name)
+        return lit, semantic, depth
+
+    def _load_models(self, scene_dir: Path, presentation: bool) -> dict[int, object]:
+        models: dict[int, object] = {}
         default_texture = rl.rl_get_texture_id_default()
         for class_id, name in enumerate(self.layout.classes):
             path = scene_dir / f"{name}.glb"
@@ -234,8 +289,8 @@ class CityRenderer:
                 if not presentation and m.texture.id == default_texture:
                     # Untextured glTF materials carry a linear base colour; the shader works in sRGB values.
                     m.color = rl.Color(_srgb_u8(m.color.r), _srgb_u8(m.color.g), _srgb_u8(m.color.b), m.color.a)
-            self.models[class_id] = model
-        self.pools = self._load_textures(textures_dir)
+            models[class_id] = model
+        return models
 
     def _load_shadow_target(self):
         fbo = rl.rl_load_framebuffer()
@@ -245,8 +300,8 @@ class CityRenderer:
         if not rl.rl_framebuffer_complete(fbo):
             raise RuntimeError("shadow framebuffer incomplete")
         rl.rl_disable_framebuffer()
-        depth = rl.Texture(depth_id, SHADOW_SIZE, SHADOW_SIZE, 1, 19)
-        return rl.RenderTexture(fbo, rl.Texture(0, SHADOW_SIZE, SHADOW_SIZE, 1, 7), depth)
+        depth = rl.Texture(depth_id, SHADOW_SIZE, SHADOW_SIZE, 1, PIXELFORMAT_DEPTH_24)
+        return rl.RenderTexture(fbo, rl.Texture(0, SHADOW_SIZE, SHADOW_SIZE, 1, PIXELFORMAT_RGBA8), depth)
 
     def _load_textures(self, root: Path) -> dict[str, dict[str, list[SurfaceTexture]]]:
         """pools[split][role]: 'train' excludes the eval-only textures listed in materials.json 'heldout'."""
@@ -385,53 +440,75 @@ class CityRenderer:
         packed = self._draw(self.target, pose, (255, 255, 255, 255), self.depth).astype(np.uint32)
         depth = ((packed[..., 0] << 16) | (packed[..., 1] << 8) | packed[..., 2]).astype(np.float32) * (FAR / 16777215.0)
         semantic = self._draw(
-            self.target, pose, (0, 0, 0, 255), self.semantic,
+            self.target,
+            pose,
+            (0, 0, 0, 255),
+            self.semantic,
             lambda c, _m: self._set(self.semantic, "classColor", [c / 255.0, 0.0, 0.0, 1.0]),
-        )[..., 0]  # fmt: skip
+        )[..., 0]
         return semantic, depth
 
-    def render_rgb(self, pose: Pose, look: Appearance, *, extra: Callable[[], None] | None = None) -> np.ndarray:
-        """uint8 [H,W,3], box-downsampled from a SUPERSAMPLE x render."""
+    def _set_lighting_uniforms(self, pose: Pose, look: Appearance, sun: np.ndarray, light_vp) -> None:
         s = self.lit
-        sun = np.asarray(look.sun_dir, dtype=np.float64)
-        sun = sun / np.linalg.norm(sun)
-        light_vp = self._render_shadow_map(pose, sun)
         rl.set_shader_value_matrix(s, rl.get_shader_location(s, "lightVP"), light_vp)
         self._set(s, "shadowTexel", [1.0 / SHADOW_SIZE])
         self._set(s, "shadowBias", [SHADOW_BIAS_M / (self.shadow_far - NEAR)])
         self._set(s, "viewPos", pose.position)
         self._set(s, "sunDir", sun)
-        for name, value in [
-            ("sunColor", look.sun_color), ("skyAmbient", look.sky_ambient), ("groundAmbient", look.ground_ambient),
-            ("tint", look.tint), ("fogColor", look.sky), ("fogDensity", [look.fog_density]), ("exposure", [look.exposure]),
-        ]:  # fmt: skip
+        uniforms = [
+            ("sunColor", look.sun_color),
+            ("skyAmbient", look.sky_ambient),
+            ("groundAmbient", look.ground_ambient),
+            ("tint", look.tint),
+            ("fogColor", look.sky),
+            ("fogDensity", [look.fog_density]),
+            ("exposure", [look.exposure]),
+        ]
+        for name, value in uniforms:
             self._set(s, name, value)
+
+    def _bind_class_materials(
+        self,
+        class_id: int,
+        model,
+        materials: dict[str, list[SurfaceTexture]],
+        mode_loc: int,
+    ) -> None:
+        s = self.lit
+        cls = self.layout.classes[class_id]
+        mode = CLASS_MODE.get(cls, 0)
+        rl.set_shader_value(s, mode_loc, ffi.new("int *", mode), rl.SHADER_UNIFORM_INT)
+        picked = materials.get(cls)
+        if picked is not None:
+            self._set(s, "detailStrength", [DETAIL_STRENGTH[cls]])
+            self._set(s, "photoColour", PHOTO_COLOUR[cls])
+            self._set(s, "tileSize", [t.size_m for t in picked])
+            if self.presentation:
+                self._set(s, "tileHeight", [t.height_m for t in picked])
+            for t, name in zip(picked, ("meanA", "meanB", "meanC")):
+                self._set(s, name, t.mean)
+        for i in range(model.materialCount):
+            maps = model.materials[i].maps
+            if picked is not None:
+                for k, t in enumerate(picked):
+                    maps[DETAIL_SLOTS[2 * k][0]].texture = t.albedo
+                    maps[DETAIL_SLOTS[2 * k + 1][0]].texture = t.normal
+            maps[SHADOW_SLOT[0]].texture = self.shadow.depth
+
+    def render_rgb(self, pose: Pose, look: Appearance, *, extra: Callable[[], None] | None = None) -> np.ndarray:
+        """uint8 [H,W,3], box-downsampled from a SUPERSAMPLE x render."""
+        sun = np.asarray(look.sun_dir, dtype=np.float64)
+        sun = sun / np.linalg.norm(sun)
+        light_vp = self._render_shadow_map(pose, sun)
+        self._set_lighting_uniforms(pose, look, sun, light_vp)
         materials = self._resolve_materials(look)
-        mode_loc = rl.get_shader_location(s, "classMode")
+        mode_loc = rl.get_shader_location(self.lit, "classMode")
 
         def bind(class_id: int, model) -> None:
-            cls = self.layout.classes[class_id]
-            mode = CLASS_MODE.get(cls, 0)
-            rl.set_shader_value(s, mode_loc, ffi.new("int *", mode), rl.SHADER_UNIFORM_INT)
-            picked = materials.get(cls)
-            if picked is not None:
-                self._set(s, "detailStrength", [DETAIL_STRENGTH[cls]])
-                self._set(s, "photoColour", PHOTO_COLOUR[cls])
-                self._set(s, "tileSize", [t.size_m for t in picked])
-                if self.presentation:
-                    self._set(s, "tileHeight", [t.height_m for t in picked])
-                for t, name in zip(picked, ("meanA", "meanB", "meanC")):
-                    self._set(s, name, t.mean)
-            for i in range(model.materialCount):
-                maps = model.materials[i].maps
-                if picked is not None:
-                    for k, t in enumerate(picked):
-                        maps[DETAIL_SLOTS[2 * k][0]].texture = t.albedo
-                        maps[DETAIL_SLOTS[2 * k + 1][0]].texture = t.normal
-                maps[SHADOW_SLOT[0]].texture = self.shadow.depth
+            self._bind_class_materials(class_id, model, materials, mode_loc)
 
         sky = tuple(int(round(255 * v)) for v in look.sky) + (255,)
-        big = self._draw(self.rgb_target, pose, sky, s, bind, extra)[..., :3].astype(np.float32)
+        big = self._draw(self.rgb_target, pose, sky, self.lit, bind, extra)[..., :3].astype(np.float32)
         h, w = self.height, self.width
         small = big.reshape(h, SUPERSAMPLE, w, SUPERSAMPLE, 3).mean((1, 3))
         return np.round(small).astype(np.uint8)

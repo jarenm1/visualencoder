@@ -16,7 +16,9 @@ Split layout (N samples, H x W):
 import json
 import multiprocessing as mp
 import queue
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -25,6 +27,7 @@ from torch.utils.data import Dataset
 from tqdm import tqdm
 
 from .city import FAR, STATE_NAMES, Appearance, CityLayout, CityRenderer, pose_state
+from .models import PATCH
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 NEAR_WALL_M = 2.0  # reject poses where too much of the view is closer than this
@@ -49,22 +52,34 @@ def _in_region(p: np.ndarray, region: tuple[float, float, float, float] | None) 
     return x0 <= p[0] <= x1 and z0 <= p[2] <= z1
 
 
-def _worker(job: dict) -> int:
-    out = Path(job["out"])
-    views = job["views"]
+@dataclass(frozen=True)
+class _WorkerJob:
+    out: str
+    scene: str
+    seed: int
+    start: int
+    stop: int
+    width: int
+    height: int
+    views: tuple[str, ...]
+    exclude_region: tuple[float, float, float, float] | None
+    progress: Any
+
+
+def _worker(job: _WorkerJob) -> int:
+    out = Path(job.out)
     mm = {
         "semantic": np.load(out / "semantic.npy", mmap_mode="r+"),
         "depth": np.load(out / "depth.npy", mmap_mode="r+"),
         "state": np.load(out / "state.npy", mmap_mode="r+"),
-        **{v: np.load(out / f"rgb_{v}.npy", mmap_mode="r+") for v in views},
+        **{v: np.load(out / f"rgb_{v}.npy", mmap_mode="r+") for v in job.views},
     }
-    region = job["exclude_region"]
-    with CityRenderer(Path(job["scene"]), job["width"], job["height"]) as renderer:
-        for i in range(job["start"], job["stop"]):
-            rng = np.random.default_rng([job["seed"], i])
+    with CityRenderer(Path(job.scene), job.width, job.height) as renderer:
+        for i in range(job.start, job.stop):
+            rng = np.random.default_rng([job.seed, i])
             while True:
                 pose = renderer.layout.sample_pose(rng)
-                if _in_region(pose.position, region):
+                if _in_region(pose.position, job.exclude_region):
                     continue
                 semantic, depth = renderer.render_geometry(pose)
                 if (depth < NEAR_WALL_M).mean() <= NEAR_WALL_FRACTION:
@@ -72,13 +87,13 @@ def _worker(job: dict) -> int:
             mm["semantic"][i] = semantic
             mm["depth"][i] = depth
             mm["state"][i] = pose_state(pose, renderer.layout.clearance(pose.position), depth)
-            for k, v in enumerate(views):
-                look = view_appearance(v, job["seed"], i, k)
+            for k, v in enumerate(job.views):
+                look = view_appearance(v, job.seed, i, k)
                 mm[v][i] = renderer.render_rgb(pose, look)
-            job["progress"].put(1)
+            job.progress.put(1)
     for a in mm.values():
         a.flush()
-    return job["stop"] - job["start"]
+    return job.stop - job.start
 
 
 def generate(
@@ -93,8 +108,8 @@ def generate(
     workers: int,
     exclude_region: tuple[float, float, float, float] | None,
 ) -> None:
-    if width % 16 or height % 16:
-        raise ValueError("width and height must be multiples of the ViT patch size (16)")
+    if width % PATCH or height % PATCH:
+        raise ValueError(f"width and height must be multiples of the ViT patch size ({PATCH})")
     out.mkdir(parents=True, exist_ok=False)
     views = view_names(random_views, novel_views)
     shapes = {
@@ -111,10 +126,21 @@ def generate(
     progress = manager.Queue()
     bounds = np.linspace(0, count, workers + 1).astype(int)
     jobs = [
-        dict(out=str(out), scene=str(scene), seed=seed, start=int(a), stop=int(b), width=width, height=height,
-             views=views, exclude_region=exclude_region, progress=progress)
-        for a, b in zip(bounds[:-1], bounds[1:]) if b > a
-    ]  # fmt: skip
+        _WorkerJob(
+            out=str(out),
+            scene=str(scene),
+            seed=seed,
+            start=int(a),
+            stop=int(b),
+            width=width,
+            height=height,
+            views=tuple(views),
+            exclude_region=exclude_region,
+            progress=progress,
+        )
+        for a, b in zip(bounds[:-1], bounds[1:])
+        if b > a
+    ]
     with ctx.Pool(len(jobs)) as pool, tqdm(total=count, desc=f"generate {out.name}", mininterval=5.0) as bar:
         result = pool.map_async(_worker, jobs)
         done = 0
