@@ -143,14 +143,18 @@ fn bounds_hit(node: BvhNode, from: [f32; 3], to: [f32; 3], radius: f32) -> bool 
     true
 }
 
+/// Class indices of landable surfaces (see [`Triangle`]).
+const CLASS_GROUND: u32 = 1;
+const CLASS_ROAD: u32 = 2;
+
 /// Classes whose surfaces are landable (ground and road). Pass as the `ignore` mask to
 /// query only non-landable geometry.
-pub const LANDABLE: u32 = 0b110;
+pub const LANDABLE: u32 = (1 << CLASS_GROUND) | (1 << CLASS_ROAD);
 
 #[inline(always)]
 fn class_bit(triangle: &Triangle) -> u32 {
     let class = triangle.a[3] as u32;
-    if class < 32 { 1 << class } else { 0 }
+    if class < u32::BITS { 1 << class } else { 0 }
 }
 
 /// Exact swept-sphere query using a stackless, radius-expanded BVH traversal.
@@ -238,6 +242,8 @@ mod tests {
         tri.a[3] = 2.0;
         assert!(!query(&tri, LANDABLE));
         tri.a[3] = 3.0;
+        assert!(query(&tri, LANDABLE));
+        tri.a[3] = 32.0;
         assert!(query(&tri, LANDABLE));
     }
 
