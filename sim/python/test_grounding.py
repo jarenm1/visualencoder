@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from city_commands import Intent, Landmarks, Scan, parse_move, parse_plan
-from gemma_goal import iou, project_boxes, start_camera
+from grounding import iou, project_boxes, start_camera
 from sim_rl.vision_landmarks import VisionLandmarks
 from waypoint_landmark_eval import actor_command
 

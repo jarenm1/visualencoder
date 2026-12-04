@@ -31,18 +31,13 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sim/python"), str(ROOT / "src")]
 
-from gemma_goal import MATCH_IOU, ask, iou, load_gemma, object_phrase, parse_box  # noqa: E402
+from gemma_model import ask, load_gemma  # noqa: E402
+from grounding import MATCH_IOU, grounding_prompt, iou, object_phrase, parse_box  # noqa: E402
 
 MIN_PATCHES = 4                  # an object must cover this many 16 px patches to be asked for
 GRID_W, GRID_H = 20, 15
 LOSS_SCALE = 8.0                 # summed answer-token loss / LOSS_SCALE keeps the old gradient size
 
-
-def prompt(instruction):
-    """The exact grounding prompt of gemma_goal.detect (train and deployment must match)."""
-    return (f"A drone receives the instruction: \"{instruction}\". Find the object it should fly to in this "
-            "drone camera image. Output a JSON list with that one object as {\"box_2d\": [ymin, xmin, ymax, xmax] "
-            "normalized to 0-1000, \"label\": name}. Output [] if it is not visible.")
 
 
 def answer(box, label):
@@ -155,7 +150,7 @@ def train(args):
         row = rng.choice(absent if rng.random() < args.absent_fraction else visible)
         image = Image.open(args.out / "train" / row["image"]).convert("RGB")
         messages = [{"role": "user", "content": [{"type": "image", "image": image},
-                                                 {"type": "text", "text": prompt(phrasing(row, rng))}]}]
+                                                 {"type": "text", "text": grounding_prompt(phrasing(row, rng))}]}]
         context = processor.apply_chat_template(messages, tokenize=True, return_dict=True, return_tensors="pt",
                                                 add_generation_prompt=True)
         target = processor.tokenizer(row["answer"] + processor.tokenizer.eos_token, add_special_tokens=False,
@@ -195,13 +190,13 @@ def evaluate(args):
         for row in rows:
             image = Image.open(args.out / "test" / row["image"]).convert("RGB")
             if row["box"] is None:
-                text, _ = ask(model, processor, image, prompt(row["instruction"]))
+                text, _ = ask(model, processor, image, grounding_prompt(row["instruction"]))
                 counts["absent"] += 1
                 counts["false_box"] += parse_box(text) is not None
                 continue
             # "the nearest X" rows are also asked as plain "the X" (how the agent words it)
             for instruction in {row["instruction"], row["instruction"].replace("the nearest ", "the ")}:
-                text, _ = ask(model, processor, image, prompt(instruction))
+                text, _ = ask(model, processor, image, grounding_prompt(instruction))
                 box = parse_box(text)
                 hit = box is not None and float(iou(np.array(row["box"]), np.array([box]))[0]) >= MATCH_IOU
                 if instruction == row["instruction"]:

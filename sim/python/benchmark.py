@@ -31,8 +31,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sim/python"), str(ROOT / "src")]
 
 from agent import TIME_LIMIT_SECONDS  # noqa: E402
-from gemma_goal import object_phrase  # noqa: E402
-from live import Pilot  # noqa: E402
+from grounding import object_phrase  # noqa: E402
+from live_pilot import Pilot  # noqa: E402
 from sim_rl.counting import TRUE_PATCHES, VEHICLE  # noqa: E402
 from sim_rl.memory import CELL  # noqa: E402
 from sim_rl.perception import object_classes  # noqa: E402

@@ -18,66 +18,23 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
 import torch
 from PIL import Image
 
+from gemma_model import detect, load_gemma
+from grounding import (INSTRUCTION_LIMIT, MATCH_IOU, iou, object_boxes, object_phrase,
+                       project_boxes, start_camera)
+
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "sim/python"), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT / "src"))  # sim_rl imports visenc from this checkout's src
 
-# A box counts as a city object when their image boxes overlap at least this much.
-MATCH_IOU = 0.3
-INSTRUCTION_LIMIT = 300
-
-
-def rotate(q, v):
-    """Rotate vectors v [..., 3] by unit quaternions q [..., 4] (xyzw)."""
-    u, w = q[..., :3], q[..., 3:]
-    t = 2 * np.cross(u, v)
-    return v + w * t + np.cross(u, t)
-
-
-def start_camera(diagnostics, metadata):
-    """Eye, forward, up of each env's body camera from diagnostics (position 0-2, quaternion 6-9)."""
-    camera = metadata["camera"]
-    tilt = camera["uptilt_rad"]
-    q = diagnostics[:, 6:10]
-    forward = rotate(q, np.array([0.0, np.sin(tilt), -np.cos(tilt)]))
-    up = rotate(q, np.array([0.0, np.cos(tilt), np.sin(tilt)]))
-    eye = diagnostics[:, 0:3] + rotate(q, np.array(camera["offset_body_m"]))
-    return eye, forward, up
-
-
-def project_boxes(eye, forward, up, centers, halves, camera):
-    """Normalized image boxes [k, 4] (x0, y0, x1, y1, top-left origin) of world AABBs seen from one
-    camera; NaN rows for boxes with a corner behind the near plane or wholly outside the frame."""
-    right = np.cross(forward, up)
-    half_tan = np.tan(camera["vertical_fov_rad"] / 2)
-    signs = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=float)
-    corners = centers[:, None] + signs[None] * halves[:, None]
-    d = corners - eye
-    depth = d @ forward
-    x = (d @ right) / (depth * half_tan * camera["aspect"])
-    y = (d @ up) / (depth * half_tan)
-    u, v = 0.5 * (x + 1), 0.5 * (1 - y)
-    boxes = np.stack((u.min(1), v.min(1), u.max(1), v.max(1)), -1)
-    valid = (depth > camera["near_m"]).all(1) & (boxes[:, 2] > 0) & (boxes[:, 0] < 1) & (boxes[:, 3] > 0) & (boxes[:, 1] < 1)
-    boxes = boxes.clip(0, 1)
-    boxes[~valid] = np.nan
-    return boxes
-
-
-def iou(box, boxes):
-    x0, y0 = np.maximum(box[0], boxes[:, 0]), np.maximum(box[1], boxes[:, 1])
-    x1, y1 = np.minimum(box[2], boxes[:, 2]), np.minimum(box[3], boxes[:, 3])
-    inter = np.clip(x1 - x0, 0, None) * np.clip(y1 - y0, 0, None)
-    area = lambda b: (b[..., 2] - b[..., 0]) * (b[..., 3] - b[..., 1])
-    return np.nan_to_num(inter / (area(box) + area(boxes) - inter + 1e-9), nan=0.0)
+# Sizing a box's area for log-ratio statistics: avoids log(0) on degenerate boxes.
+MIN_AREA = 1e-6
+FRAME_WIDTH, FRAME_HEIGHT = 320, 240
 
 
 def frames(args):
@@ -88,7 +45,8 @@ def frames(args):
     from sim_rl.native import CudaEnv
     args.out.mkdir(parents=True, exist_ok=True)
     seed = TEST_SEED if args.seed is None else args.seed
-    with CudaEnv(DEFAULT_LIBRARY, args.num_envs, seed, 320, 240, TEST_STYLE, "velocity") as env, env.execution():
+    size = (FRAME_WIDTH, FRAME_HEIGHT)
+    with CudaEnv(DEFAULT_LIBRARY, args.num_envs, seed, *size, TEST_STYLE, "velocity") as env, env.execution():
         env.write_curriculum(fixed_lanes(env.device, appearance=args.appearance))
         env.reset(seed)
         images = (env.obs.clamp(0, 1) * 255).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
@@ -107,75 +65,17 @@ def frames(args):
     print(f"wrote {args.num_envs} start frames (seed {seed}) to {args.out}")
 
 
-def load_gemma(model_id, quantize=False):
-    """Gemma 4 on the GPU except the per-layer embedding table (5.6 GB for E4B).
-
-    That table is only a per-token lookup, so it stays in host memory and its result is
-    copied to the GPU; accelerate's offload instead re-uploads the whole table per call.
-    ``quantize`` stores the language model's linear layers as 4-bit NF4 (bitsandbytes, bf16
-    compute); the vision tower and embeddings stay bf16. Same model, a quarter of the weight memory.
-    """
-    from transformers import AutoModelForMultimodalLM
-    model = AutoModelForMultimodalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map="cpu")
-    language = model.model.language_model
-    table = language._modules.pop("embed_tokens_per_layer", None)
-    if quantize:
-        quantize_linear(language)
-    model.to("cuda")
-    if table is not None:
-        language._modules["embed_tokens_per_layer"] = table
-        lookup = table.forward
-        table.forward = lambda ids, *rest, **kw: lookup(ids.cpu(), *rest, **kw).to("cuda", non_blocking=True)
-    return model.eval()
-
-
-def quantize_linear(module):
-    """Replace every nn.Linear under ``module`` with a bitsandbytes NF4 Linear4bit holding the same
-    weights; quantization happens when the module moves to the GPU."""
-    import bitsandbytes as bnb
-    for name, child in list(module.named_children()):
-        if isinstance(child, torch.nn.Linear):
-            layer = bnb.nn.Linear4bit(child.in_features, child.out_features, bias=child.bias is not None,
-                                      compute_dtype=torch.bfloat16, quant_type="nf4")
-            layer.weight = bnb.nn.Params4bit(child.weight.data, requires_grad=False, quant_type="nf4")
-            if child.bias is not None:
-                layer.bias = torch.nn.Parameter(child.bias.data, requires_grad=False)
-            setattr(module, name, layer)
-        else:
-            quantize_linear(child)
-
-
-def ask(model, processor, image, prompt, max_new_tokens=96):
-    """One greedy Gemma answer with optional image context -> (text, seconds)."""
-    content = [{"type": "text", "text": prompt}]
-    if image is not None:
-        content.insert(0, {"type": "image", "image": image})
-    inputs = processor.apply_chat_template([{"role": "user", "content": content}], tokenize=True, return_dict=True,
-                                           return_tensors="pt", add_generation_prompt=True).to("cuda")
-    start = time.monotonic()
-    with torch.no_grad():
-        output = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
-    latency = time.monotonic() - start
-    return processor.decode(output[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True).strip(), latency
-
-
-def parse_box(text):
-    """First [ymin, xmin, ymax, xmax] (0-1000) in ``text`` -> normalized [x0, y0, x1, y1], or None."""
-    match = re.search(r"\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]", text)
-    if not match:
-        return None
-    y0, x0, y1, x1 = (min(max(int(v) / 1000, 0.0), 1.0) for v in match.groups())
-    box = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
-    return box if box[2] - box[0] > 0.01 and box[3] - box[1] > 0.01 else None
-
-
-def detect(model, processor, image, instruction):
-    """Gemma's box for the instructed object -> (normalized [x0, y0, x1, y1] or None, raw answer, seconds)."""
-    prompt = (f"A drone receives the instruction: \"{instruction}\". Find the object it should fly to in this "
-              "drone camera image. Output a JSON list with that one object as {\"box_2d\": [ymin, xmin, ymax, xmax] "
-              "normalized to 0-1000, \"label\": name}. Output [] if it is not visible.")
-    text, latency = ask(model, processor, image, prompt)
-    return parse_box(text), text, latency
+def match_box(box, env, record, layout, targets, centers, halves):
+    """The city object whose projected box (from this env's camera) overlaps ``box`` most, or {}."""
+    projected = project_boxes(np.array(env["eye"]), np.array(env["forward"]), np.array(env["up"]),
+                              centers, halves, record["camera"])
+    overlap = iou(np.array(box), projected)
+    best = int(overlap.argmax())
+    if overlap[best] < MATCH_IOU:
+        return {}
+    index = int(targets[best])
+    return {"object": index, "object_class": layout[index]["class"], "asset": layout[index]["asset"],
+            "iou": round(float(overlap[best]), 3), "center": centers[best].tolist(), "half": halves[best].tolist()}
 
 
 def ground(args):
@@ -187,9 +87,7 @@ def ground(args):
     record = json.loads((args.out / "frames.json").read_text())
     layout = json.loads((ROOT / "assets/city/layout.json").read_text())["objects"]
     targets = np.array(record["targets"])
-    lo = np.array([layout[i]["min"] for i in targets], dtype=float)
-    hi = np.array([layout[i]["max"] for i in targets], dtype=float)
-    centers, halves = (lo + hi) / 2, (hi - lo) / 2
+    centers, halves = object_boxes(layout, targets)
     processor = AutoProcessor.from_pretrained(args.model)
     model = load_gemma(args.model, args.quantize)
     boxes = []
@@ -198,14 +96,7 @@ def ground(args):
         box, answer, latency = detect(model, processor, image, instruction)
         entry = {"env": env["env"], "box": box, "answer": answer, "latency_s": round(latency, 3), "object": None}
         if box is not None:
-            projected = project_boxes(np.array(env["eye"]), np.array(env["forward"]), np.array(env["up"]),
-                                      centers, halves, record["camera"])
-            overlap = iou(np.array(box), projected)
-            best = int(overlap.argmax())
-            if overlap[best] >= MATCH_IOU:
-                index = int(targets[best])
-                entry.update(object=index, object_class=layout[index]["class"], asset=layout[index]["asset"],
-                             iou=round(float(overlap[best]), 3), center=centers[best].tolist(), half=halves[best].tolist())
+            entry.update(match_box(box, env, record, layout, targets, centers, halves))
         boxes.append(entry)
         print(json.dumps({k: entry[k] for k in ("env", "box", "object", "latency_s")}), flush=True)
     found = sum(entry["box"] is not None for entry in boxes)
@@ -217,12 +108,48 @@ def ground(args):
     print(json.dumps({"instruction": instruction, "found": found, "matched": matched}), flush=True)
 
 
-def object_phrase(asset):
-    """Plain noun phrase for a layout asset: 'cars:sedan-sports' -> 'sports sedan',
-    'suburban:building-type-c' -> 'building', 'nature:stone_largeB' -> 'large stone'."""
-    words = [re.sub(r"[A-Z]$", "", word) for word in re.split(r"[-_]", asset.split(":")[-1])]
-    words = [word for word in words if len(word) > 1 and word != "type"]
-    return " ".join(reversed(words)) if len(words) > 1 else words[0]
+def bench_frames(visible, rng, visible_count, absent_count):
+    """Indices of mined frames: ``visible_count`` with the target in view, then ``absent_count`` without."""
+    return np.concatenate((rng.choice(np.flatnonzero(visible), visible_count, replace=False),
+                           rng.choice(np.flatnonzero(~visible), absent_count, replace=False)))
+
+
+def clamped_area(box):
+    return max((box[2] - box[0]) * (box[3] - box[1]), MIN_AREA)
+
+
+def bench_row(index, privileged, diagnostics, layout, visible, box_for):
+    """One mined frame's grounding result; ``box_for(image, instruction)`` -> (box, answer, latency)."""
+    asset = layout[int(diagnostics[index, 27])]["asset"]
+    instruction = f"Fly to the {object_phrase(asset)}."
+    box, answer, latency = box_for(index, instruction)
+    row = {"frame": int(index), "asset": asset, "instruction": instruction, "visible": bool(visible[index]),
+           "box": box, "answer": answer, "latency_s": round(latency, 3)}
+    if visible[index]:
+        x0, y0, x1, y1 = privileged[index, 25:29]
+        truth = np.array([(x0 + 1) / 2, (1 - y1) / 2, (x1 + 1) / 2, (1 - y0) / 2])
+        row["truth"] = truth.round(4).tolist()
+        if box is not None:
+            b = np.array(box)
+            row["iou"] = float(iou(truth, b[None])[0])
+            row["centre_offset"] = (((b[:2] + b[2:]) - (truth[:2] + truth[2:])) / 2).round(4).tolist()
+            row["log_area_ratio"] = float(np.log(clamped_area(b) / clamped_area(truth)))
+    return row
+
+
+def bench_summary(rows, args, mined):
+    seen = [row for row in rows if row["visible"]]
+    boxed = [row for row in seen if row["box"] is not None]
+    absent = [row for row in rows if not row["visible"]]
+    mean = lambda values: float(np.mean(values)) if values else None
+    return {"model": args.model, "mined": str(mined), "upscale": args.upscale, "match_iou": MATCH_IOU,
+            "visible": len(seen), "visible_boxed": len(boxed),
+            "visible_hit": sum(row["iou"] >= MATCH_IOU for row in boxed),
+            "visible_mean_iou": mean([row.get("iou", 0.0) for row in seen]),
+            "centre_offset_mean": np.mean([row["centre_offset"] for row in boxed], 0).round(4).tolist() if boxed else None,
+            "log_area_ratio_mean": mean([row["log_area_ratio"] for row in boxed]),
+            "absent": len(absent), "absent_false_box": sum(row["box"] is not None for row in absent),
+            "latency_s_mean": mean([row["latency_s"] for row in rows]), "rows": rows}
 
 
 def bench(args):
@@ -238,44 +165,22 @@ def bench(args):
     layout = json.loads((ROOT / "assets/city/layout.json").read_text())["objects"]
     rng = np.random.default_rng(args.seed or 0)
     visible = privileged[:, 14] > 0.5
-    chosen = np.concatenate((rng.choice(np.flatnonzero(visible), args.visible, replace=False),
-                             rng.choice(np.flatnonzero(~visible), args.absent, replace=False)))
+    chosen = bench_frames(visible, rng, args.visible, args.absent)
     processor = AutoProcessor.from_pretrained(args.model)
     model = load_gemma(args.model, args.quantize)
-    rows = []
-    for index in chosen:
-        asset = layout[int(diagnostics[index, 27])]["asset"]
-        instruction = f"Fly to the {object_phrase(asset)}."
+
+    def box_for(index, instruction):
         image = Image.fromarray(np.ascontiguousarray(images[index].transpose(1, 2, 0)))
         if args.upscale > 1:
             image = image.resize((image.width * args.upscale, image.height * args.upscale), Image.LANCZOS)
-        box, answer, latency = detect(model, processor, image, instruction)
-        row = {"frame": int(index), "asset": asset, "instruction": instruction, "visible": bool(visible[index]),
-               "box": box, "answer": answer, "latency_s": round(latency, 3)}
-        if visible[index]:
-            x0, y0, x1, y1 = privileged[index, 25:29]
-            truth = np.array([(x0 + 1) / 2, (1 - y1) / 2, (x1 + 1) / 2, (1 - y0) / 2])
-            row["truth"] = truth.round(4).tolist()
-            if box is not None:
-                b = np.array(box)
-                row["iou"] = float(iou(truth, b[None])[0])
-                row["centre_offset"] = (((b[:2] + b[2:]) - (truth[:2] + truth[2:])) / 2).round(4).tolist()
-                area = lambda r: max((r[2] - r[0]) * (r[3] - r[1]), 1e-6)
-                row["log_area_ratio"] = float(np.log(area(b) / area(truth)))
+        return detect(model, processor, image, instruction)
+
+    rows = []
+    for index in chosen:
+        row = bench_row(index, privileged, diagnostics, layout, visible, box_for)
         rows.append(row)
         print(json.dumps({k: row.get(k) for k in ("frame", "instruction", "visible", "box", "iou")}), flush=True)
-    seen = [row for row in rows if row["visible"]]
-    boxed = [row for row in seen if row["box"] is not None]
-    absent = [row for row in rows if not row["visible"]]
-    mean = lambda values: float(np.mean(values)) if values else None
-    summary = {"model": args.model, "mined": str(data), "upscale": args.upscale, "match_iou": MATCH_IOU,
-               "visible": len(seen), "visible_boxed": len(boxed),
-               "visible_hit": sum(row["iou"] >= MATCH_IOU for row in boxed),
-               "visible_mean_iou": mean([row.get("iou", 0.0) for row in seen]),
-               "centre_offset_mean": np.mean([row["centre_offset"] for row in boxed], 0).round(4).tolist() if boxed else None,
-               "log_area_ratio_mean": mean([row["log_area_ratio"] for row in boxed]),
-               "absent": len(absent), "absent_false_box": sum(row["box"] is not None for row in absent),
-               "latency_s_mean": mean([row["latency_s"] for row in rows]), "rows": rows}
+    summary = bench_summary(rows, args, data)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / f"bench-x{args.upscale}.json").write_text(json.dumps(summary, indent=1) + "\n")
     print(json.dumps({k: v for k, v in summary.items() if k != "rows"}), flush=True)

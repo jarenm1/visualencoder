@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from city_commands import SCAN_SECONDS, Landmarks, parse_move
-from gemma_goal import rotate
+from grounding import box_distance, rotate
 from sim_rl.artifacts import DEFAULT_LIBRARY, sha256
 from sim_rl.protocol import TEST_SEED, TEST_STYLE
 from sim_rl.policies import build_policy
@@ -30,10 +30,6 @@ LOCATION_TOLERANCE_M = 3.0
 
 def pose(env):
     return torch.cat((env.diagnostics[:, :3], env.diagnostics[:, 6:10]), dim=-1)
-
-
-def box_distance(point, center, half):
-    return np.linalg.norm(np.maximum(np.abs(point - center) - half, 0))
 
 
 def scan(env, seed, observe=None):

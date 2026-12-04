@@ -7,7 +7,7 @@ goal evidence) and answers with one JSON action:
 
   {"action": "explore"}                     explore skill (policy explore command)
   {"action": "go", "label": "red car"}      fly to that object; Gemma boxes it with the grounding
-                                            prompt (gemma_goal.detect), "not visible" if it cannot
+                                            prompt (gemma_model.detect), "not visible" if it cannot
   {"action": "answer", "text": "..."}       finish with an answer (e.g. a count)
 
 Planning and grounding are separate calls so a grounding adapter (gemma_tune.py) can serve the box
@@ -21,7 +21,7 @@ import contextlib
 import json
 import re
 
-from gemma_goal import ask, detect
+from gemma_model import ask, detect
 from sim_rl.memory import CELL, EGO_RADIUS
 
 PLAN_SECONDS = 5.0
