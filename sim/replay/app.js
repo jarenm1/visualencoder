@@ -69,7 +69,7 @@ function frameAt(time) {
   return Math.min(environment().frame_count - 1, Math.max(0, Math.floor(time * manifest.control_hz + FRAME_EPSILON_SECONDS)));
 }
 function clampFrame(frame) { return Math.max(0, Math.min(environment().frame_count - 1, frame)); }
-function stateFieldIndex(name) { return manifest.state_fields?.indexOf(name) ?? -1; }
+function stateFieldIndex(name) { return manifest.state_fields.indexOf(name); }
 function stateValue(state, name) { return state[stateFieldIndex(name)]; }
 function visibilityLabel(bucket, fallback) { return VISIBILITY_LABELS[bucket] ?? fallback; }
 function mapsLoaded() {
