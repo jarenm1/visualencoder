@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define SIM_ENV_ABI_VERSION 7
+#define SIM_ENV_ABI_VERSION 8
 
 /* Field identifiers for sim_env_buffer(). */
 enum sim_env_field {
