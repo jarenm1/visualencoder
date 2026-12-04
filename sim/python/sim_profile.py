@@ -15,7 +15,7 @@ from pathlib import Path
 
 import torch
 
-from sim_rl.cli import DEFAULT_LIBRARY
+from sim_rl.artifacts import DEFAULT_LIBRARY
 from sim_rl.native import CudaEnv
 
 

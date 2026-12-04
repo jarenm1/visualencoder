@@ -8,7 +8,7 @@ import unittest
 
 import torch
 
-from sim_rl.cli import CHECKPOINT_FORMAT, TRANSFER_SOURCE, load_checkpoint, native_provenance, validate_checkpoint
+from sim_rl.checkpoints import CHECKPOINT_FORMAT, TRANSFER_SOURCE, load_checkpoint, native_provenance, validate_checkpoint
 from sim_rl.native import ABI_VERSION, HORIZON, TASK
 
 

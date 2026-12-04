@@ -31,7 +31,7 @@ from torch import nn
 
 from visenc.models import Student, load_encoder, load_lingbot, save_backbone
 
-from .cli import emit
+from .artifacts import emit
 from .posttrain import anchor_batch, image_array
 
 SMALL_PATCHES = 8          # an object covering at most this many patches in a frame counts as small

@@ -82,7 +82,8 @@ def iou(box, boxes):
 
 def frames(args):
     """Save start frames and cameras of a fresh held-out batch (same seed/envs replay later)."""
-    from sim_rl.cli import DEFAULT_LIBRARY, TEST_SEED, TEST_STYLE
+    from sim_rl.artifacts import DEFAULT_LIBRARY
+    from sim_rl.protocol import TEST_SEED, TEST_STYLE
     from sim_rl.curriculum import fixed_lanes
     from sim_rl.native import CudaEnv
     args.out.mkdir(parents=True, exist_ok=True)

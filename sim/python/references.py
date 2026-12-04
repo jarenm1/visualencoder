@@ -31,7 +31,8 @@ VISIBLE = 0
 
 
 def build(args):
-    from sim_rl.cli import DEFAULT_LIBRARY, TRAIN_STYLE
+    from sim_rl.artifacts import DEFAULT_LIBRARY
+    from sim_rl.protocol import TRAIN_STYLE
     from sim_rl.curriculum import fixed_lanes
     from sim_rl.features import crop_goals
     from sim_rl.native import CudaEnv

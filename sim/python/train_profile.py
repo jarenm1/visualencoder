@@ -19,7 +19,11 @@ from pathlib import Path
 
 import torch
 
-from sim_rl.cli import TRAIN_STYLE, build_policy, commands_of, make_config, open_env, parser
+from sim_rl.cli import build_parser
+from sim_rl.envs import open_env
+from sim_rl.policies import build_policy
+from sim_rl.protocol import TRAIN_STYLE
+from sim_rl.run_config import commands_of, make_config
 from sim_rl.features import FrozenFeatures
 from sim_rl.ppo import Trainer
 
@@ -105,7 +109,7 @@ def main():
     own.add_argument("--iterations", type=int, default=3)
     own.add_argument("--out", type=Path, required=True)
     mine, rest = own.parse_known_args()
-    args = parser().parse_args(["train", *rest, "--out", "/tmp/train-profile-unused"])
+    args = build_parser().parse_args(["train", *rest, "--out", "/tmp/train-profile-unused"])
     rows = []
     mine.out.parent.mkdir(parents=True, exist_ok=True)
     for n in mine.envs:

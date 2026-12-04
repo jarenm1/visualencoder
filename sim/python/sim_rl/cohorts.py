@@ -3,8 +3,10 @@ from typing import Any
 
 import torch
 
-from .cli import (TEST_SEED, TEST_STYLE, build_policy, check_episodes, emit, load_checkpoint,
-                  sha256, validate_checkpoint)
+from .protocol import TEST_SEED, TEST_STYLE, check_episodes
+from .policies import build_policy
+from .artifacts import emit, sha256
+from .checkpoints import load_checkpoint, validate_checkpoint
 from .curriculum import UNIFORM_WEIGHTS
 from .evaluation import evaluate
 from .features import checkpoint_features

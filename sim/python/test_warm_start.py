@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from sim_rl.cli import warm_start
+from sim_rl.checkpoints import warm_start
 from sim_rl.memory import CANDIDATE_WIDTH, CHANNELS, EGO, VIEW_WIDTH
 from sim_rl.model import GOAL_COMMAND, ActorCritic
 from sim_rl.native import PRIVILEGED_WIDTH, PROPRIO_WIDTH

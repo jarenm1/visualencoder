@@ -11,8 +11,11 @@ import torch
 
 from city_commands import SCAN_SECONDS, Landmarks, parse_move
 from gemma_goal import rotate
-from sim_rl.cli import (DEFAULT_LIBRARY, TEST_SEED, TEST_STYLE, build_policy, load_checkpoint,
-                       open_env_checkpoint, sha256, validate_checkpoint)
+from sim_rl.artifacts import DEFAULT_LIBRARY, sha256
+from sim_rl.protocol import TEST_SEED, TEST_STYLE
+from sim_rl.policies import build_policy
+from sim_rl.checkpoints import load_checkpoint, validate_checkpoint
+from sim_rl.envs import open_env_checkpoint
 from sim_rl.curriculum import fixed_lanes
 from sim_rl.features import checkpoint_features
 from sim_rl.model import deterministic_action

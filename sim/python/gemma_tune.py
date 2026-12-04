@@ -81,7 +81,8 @@ def frame_examples(objects, depth, layout, rng, absent_names):
 
 
 def data(args):
-    from sim_rl.cli import DEFAULT_LIBRARY, TEST_SEED, TEST_STYLE, TRAIN_STYLE
+    from sim_rl.artifacts import DEFAULT_LIBRARY
+    from sim_rl.protocol import TEST_SEED, TEST_STYLE, TRAIN_STYLE
     from sim_rl.native import CudaEnv
     from sim_rl.perception import OU_BIAS, OU_SIGMA, OU_THETA
     from sim_rl.curriculum import fixed_lanes

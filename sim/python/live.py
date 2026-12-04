@@ -35,8 +35,10 @@ from agent import Agent, summarize  # noqa: E402
 from city_commands import Landmarks, SCAN_SECONDS, Scan, parse_move, parse_plan, planner_prompt  # noqa: E402
 from references import ReferenceLibrary  # noqa: E402
 from gemma_goal import MATCH_IOU, ask, detect, iou, project_boxes, rotate, start_camera  # noqa: E402
-from sim_rl.cli import (DEFAULT_LIBRARY, TEST_STYLE, build_policy, load_checkpoint,  # noqa: E402
-                        validate_checkpoint)
+from sim_rl.artifacts import DEFAULT_LIBRARY
+from sim_rl.protocol import TEST_STYLE
+from sim_rl.policies import build_policy
+from sim_rl.checkpoints import load_checkpoint, validate_checkpoint
 from sim_rl.curriculum import fixed_lanes  # noqa: E402
 from sim_rl.features import checkpoint_features, crop_goals, square_goal_box  # noqa: E402
 from sim_rl.memory import CELL, GRID, SpatialMemory, observe as observe_memory  # noqa: E402

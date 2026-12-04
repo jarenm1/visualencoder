@@ -12,7 +12,9 @@ from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "sim/python")]
-from sim_rl.cli import DEFAULT_LIBRARY, TEST_SEED, TEST_STYLE, load_checkpoint  # noqa: E402
+from sim_rl.artifacts import DEFAULT_LIBRARY
+from sim_rl.protocol import TEST_SEED, TEST_STYLE
+from sim_rl.checkpoints import load_checkpoint
 from sim_rl.features import FrozenFeatures, precision_of  # noqa: E402
 from sim_rl.native import DEFAULT_CITY  # noqa: E402
 from sim_rl.replay import OUTCOME_FIELDS, STATE_FIELDS, capture  # noqa: E402
