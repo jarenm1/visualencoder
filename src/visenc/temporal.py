@@ -34,8 +34,9 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .models import PATCH
+
 MODES = ("reset", "fifo", "inside", "late")
-PATCH = 16
 MEM = 16  # memory tokens visible to the readout (16 slots / 4 frames x 4 pooled tokens / 16 constants)
 FIFO_FRAMES = 4
 FIFO_STRIDE = 3
@@ -44,16 +45,17 @@ FIFO_TOKENS = 4  # pooled tokens per frame
 TemporalState = tuple[Tensor, int] | None
 
 
-def _attend(q: Tensor, k: Tensor, v: Tensor, mask: Tensor | None, heads: int) -> Tensor:
-    """q [N,Lq,A], k/v [N,Lk,A], mask [N,Lk] bool (True = attend; at least one True per row) -> [N,Lq,A]."""
-    n, lq, a = q.shape
-    lk = k.shape[1]
-    q = q.reshape(n, lq, heads, a // heads).transpose(1, 2)
-    k = k.reshape(n, lk, heads, a // heads).transpose(1, 2)
-    v = v.reshape(n, lk, heads, a // heads).transpose(1, 2)
+def _attend(queries: Tensor, keys: Tensor, values: Tensor, mask: Tensor | None, heads: int) -> Tensor:
+    """queries [N,Lq,A], keys/values [N,Lk,A], mask [N,Lk] bool (True = attend; at least one True per row) -> [N,Lq,A]."""
+    batch_size, query_len, attn_dim = queries.shape
+    key_len = keys.shape[1]
+    head_dim = attn_dim // heads
+    q_heads = queries.reshape(batch_size, query_len, heads, head_dim).transpose(1, 2)
+    k_heads = keys.reshape(batch_size, key_len, heads, head_dim).transpose(1, 2)
+    v_heads = values.reshape(batch_size, key_len, heads, head_dim).transpose(1, 2)
     attn_mask = None if mask is None else mask[:, None, None, :]
-    out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
-    return out.transpose(1, 2).reshape(n, lq, a)
+    attended = F.scaled_dot_product_attention(q_heads, k_heads, v_heads, attn_mask=attn_mask)
+    return attended.transpose(1, 2).reshape(batch_size, query_len, attn_dim)
 
 
 class _Writer(nn.Module):
@@ -69,8 +71,9 @@ class _Writer(nn.Module):
         self.v = nn.Linear(dim, width)
 
     def forward(self, queries: Tensor, tokens: Tensor) -> Tensor:
-        t = self.ln(tokens)
-        return _attend(self.q(self.q_ln(queries)), self.k(t), self.v(t), None, self.heads)
+        norm_tokens = self.ln(tokens)
+        projected_q = self.q(self.q_ln(queries))
+        return _attend(projected_q, self.k(norm_tokens), self.v(norm_tokens), None, self.heads)
 
 
 class _Reader(nn.Module):
@@ -86,9 +89,10 @@ class _Reader(nn.Module):
         self.o = nn.Linear(width, dim)
         self.gate = nn.Parameter(torch.zeros(dim))
 
-    def forward(self, x: Tensor, mem: Tensor, mask: Tensor) -> Tensor:
-        out = _attend(self.q(self.ln(x)), self.k(mem), self.v(mem), mask, self.heads)
-        return x + self.gate * self.o(out)
+    def forward(self, tokens: Tensor, memory: Tensor, valid_mask: Tensor) -> Tensor:
+        projected_q = self.q(self.ln(tokens))
+        attended = _attend(projected_q, self.k(memory), self.v(memory), valid_mask, self.heads)
+        return tokens + self.gate * self.o(attended)
 
 
 class _Head(nn.Module):
@@ -124,19 +128,21 @@ class TemporalEncoder(nn.Module):
         if len(vit.blocks) < 3:
             raise ValueError("backbone needs at least 3 blocks to split prefix and tail")
 
-        # Memory parameters (mode-specific; see module docstring).
-        if mode in ("reset", "inside", "late"):
+        self._init_memory_modules(width, heads)
+        self.reader = _Reader(self.dim, width, heads)
+        self.head = _Head(self.dim, head_hidden)
+
+    def _init_memory_modules(self, width: int, heads: int) -> None:
+        if self.mode in ("reset", "inside", "late"):
             self.slots = nn.Parameter(torch.randn(MEM, width) * 0.02)
-        if mode in ("inside", "late"):
+        if self.mode in ("inside", "late"):
             self.write = _Writer(self.dim, width, heads)
             self.cand = nn.Linear(width, width)
             self.gate = nn.Linear(2 * width, width)
             nn.init.constant_(self.gate.bias, -1.0)
-        if mode == "fifo":
+        elif self.mode == "fifo":
             self.write = _Writer(self.dim, width, heads)
             self.fifo_q = nn.Parameter(torch.randn(FIFO_TOKENS, width) * 0.02)
-        self.reader = _Reader(self.dim, width, heads)
-        self.head = _Head(self.dim, head_hidden)
 
     def train(self, mode: bool = True) -> "TemporalEncoder":
         super().train(mode)
@@ -149,34 +155,45 @@ class TemporalEncoder(nn.Module):
     def _vit(self) -> nn.Module:
         return self.backbone.model
 
-    def _rope(self, h: int, w: int):
+    @property
+    def _device(self) -> torch.device:
+        return self.reader.q.weight.device
+
+    @property
+    def _dtype(self) -> torch.dtype:
+        return self.reader.q.weight.dtype
+
+    def _rope(self, grid_h: int, grid_w: int):
         rope = self._vit.rope_embed
-        return None if rope is None else rope(H=h, W=w)
+        return None if rope is None else rope(H=grid_h, W=grid_w)
 
     def _tail(self, tokens: Tensor, rope) -> Tensor:
-        for blk in self._vit.blocks[-2:]:
-            tokens = blk(tokens, rope)
+        for block in self._vit.blocks[-2:]:
+            tokens = block(tokens, rope)
         return self._vit.norm(tokens)
 
-    def _grid(self, length: int, grid: tuple[int, int] | None) -> tuple[int, int]:
-        patches = length - 1 - self.n_storage
+    def _split_tokens(self, tokens: Tensor) -> tuple[Tensor, Tensor]:
+        return tokens[..., 0, :], tokens[..., 1 + self.n_storage :, :]
+
+    def _grid(self, token_len: int, grid: tuple[int, int] | None) -> tuple[int, int]:
+        num_patches = token_len - 1 - self.n_storage
         if grid is None:
-            side = math.isqrt(patches)
-            if side * side != patches:
-                raise ValueError(f"{patches} patch tokens is not square; pass grid=(h, w)")
+            side = math.isqrt(num_patches)
+            if side * side != num_patches:
+                raise ValueError(f"{num_patches} patch tokens is not square; pass grid=(h, w)")
             return side, side
-        if grid[0] * grid[1] != patches:
-            raise ValueError(f"grid {grid} does not match {patches} patch tokens")
+        if grid[0] * grid[1] != num_patches:
+            raise ValueError(f"grid {grid} does not match {num_patches} patch tokens")
         return grid
 
     @torch.no_grad()
     def prefix(self, images: Tensor) -> Tensor:
         """images float [B,3,H,W] in [0,1] -> frozen prefix tokens [B,L,D] (blocks[:-2] applied, pre-norm)."""
-        h, w = images.shape[-2] // PATCH, images.shape[-1] // PATCH
+        grid_h, grid_w = images.shape[-2] // PATCH, images.shape[-1] // PATCH
         tokens, _ = self._vit.prepare_tokens_with_masks((images - self.backbone.mean) / self.backbone.std)
-        rope = self._rope(h, w)
-        for blk in self._vit.blocks[:-2]:
-            tokens = blk(tokens, rope)
+        rope = self._rope(grid_h, grid_w)
+        for block in self._vit.blocks[:-2]:
+            tokens = block(tokens, rope)
         return tokens
 
     @torch.no_grad()
@@ -184,96 +201,135 @@ class TemporalEncoder(nn.Module):
         """Unadapted backbone tokens for prefix features [B,T,L,D] -> (cls [B,T,D], patches [B,T,P,D]).
 
         Use as the reconstruction target for the adapted tokens returned by ``step_cached``."""
-        b, t_len, length, d = features.shape
-        h, w = self._grid(length, grid)
-        tokens = self._tail(features.flatten(0, 1).to(self.reader.q.weight.dtype), self._rope(h, w))
-        tokens = tokens.reshape(b, t_len, length, d)
-        return tokens[:, :, 0], tokens[:, :, 1 + self.n_storage :]
+        batch_size, seq_len, token_len, embed_dim = features.shape
+        grid_h, grid_w = self._grid(token_len, grid)
+        tokens = self._tail(features.flatten(0, 1).to(self._dtype), self._rope(grid_h, grid_w))
+        return self._split_tokens(tokens.reshape(batch_size, seq_len, token_len, embed_dim))
 
     @torch.no_grad()
     def forward(self, images: Tensor) -> tuple[Tensor, Tensor]:
         """Conventional cold-start encoder: images [B,3,H,W] in [0,1] -> (cls [B,D], patches [B,P,D]).
 
         Identical to the frozen backbone's ``forward_features`` (no adapter, no state)."""
-        h, w = images.shape[-2] // PATCH, images.shape[-1] // PATCH
-        tokens = self._tail(self.prefix(images), self._rope(h, w))
-        return tokens[:, 0], tokens[:, 1 + self.n_storage :]
+        grid_h, grid_w = images.shape[-2] // PATCH, images.shape[-1] // PATCH
+        tokens = self._tail(self.prefix(images), self._rope(grid_h, grid_w))
+        return self._split_tokens(tokens)
 
     # ----- recurrent memory -----
 
-    def _read(self, state: TemporalState, batch: int) -> tuple[Tensor, Tensor] | None:
+    def _read_fifo(self, memory: Tensor, frame_count: int) -> tuple[Tensor, Tensor]:
+        snapshot_count = min(FIFO_FRAMES, (frame_count + FIFO_STRIDE - 1) // FIFO_STRIDE)
+        valid_mask = torch.arange(MEM, device=memory.device) >= MEM - FIFO_TOKENS * snapshot_count
+        return memory, valid_mask
+
+    def _read(self, state: TemporalState, batch_size: int) -> tuple[Tensor, Tensor] | None:
         """(memory [B,MEM,width], valid mask [MEM]) visible to the next frame; None when no history exists."""
-        valid_all = torch.ones(MEM, dtype=torch.bool, device=self.reader.q.weight.device)
         if self.mode == "reset":
-            return self.slots.unsqueeze(0).expand(batch, -1, -1), valid_all
+            valid_all = torch.ones(MEM, dtype=torch.bool, device=self._device)
+            return self.slots.unsqueeze(0).expand(batch_size, -1, -1), valid_all
         if state is None:
             return None
-        mem, n = state
+        memory, frame_count = state
         if self.mode == "fifo":
-            count = min(FIFO_FRAMES, (n + FIFO_STRIDE - 1) // FIFO_STRIDE)
-            return mem, torch.arange(MEM, device=mem.device) >= MEM - FIFO_TOKENS * count
-        return mem, valid_all
+            return self._read_fifo(memory, frame_count)
+        valid_all = torch.ones(MEM, dtype=torch.bool, device=self._device)
+        return memory, valid_all
 
-    def _advance(self, state: TemporalState, tokens: Tensor, batch: int) -> TemporalState:
+    def _advance_fifo(self, state: TemporalState, tokens: Tensor, batch_size: int) -> tuple[Tensor, int]:
+        if state is None:
+            history, frame_count = tokens.new_zeros(batch_size, MEM, self.width, dtype=torch.float32), 0
+        else:
+            history, frame_count = state
+        if frame_count % FIFO_STRIDE != 0:
+            return history, frame_count + 1
+        queries = self.fifo_q.unsqueeze(0).expand(batch_size, -1, -1)
+        pooled = self.write(queries, tokens)
+        return torch.cat([history[:, FIFO_TOKENS:], pooled.float()], dim=1), frame_count + 1
+
+    def _advance_gated_slots(self, state: TemporalState, tokens: Tensor, batch_size: int) -> tuple[Tensor, int]:
+        if state is None:
+            slots, frame_count = self.slots.unsqueeze(0).expand(batch_size, -1, -1), 0
+        else:
+            slots, frame_count = state
+        attended = self.write(slots, tokens)
+        candidate = torch.tanh(self.cand(attended))
+        update_gate = torch.sigmoid(self.gate(torch.cat([slots, candidate], dim=-1)))
+        updated_slots = ((1 - update_gate) * slots + update_gate * candidate).float()
+        return updated_slots, frame_count + 1
+
+    def _advance(self, state: TemporalState, tokens: Tensor, batch_size: int) -> TemporalState:
         """Fold one frame's tokens [B,L,D] into the state. Depends on frozen-prefix tokens only."""
         if self.mode == "reset":
             return None
         if self.mode == "fifo":
-            if state is None:
-                old, n = tokens.new_zeros(batch, MEM, self.width, dtype=torch.float32), 0
-            else:
-                old, n = state
-            if n % FIFO_STRIDE != 0:
-                return old, n + 1
-            new = self.write(self.fifo_q.unsqueeze(0).expand(batch, -1, -1), tokens)
-            return torch.cat([old[:, FIFO_TOKENS:], new.float()], 1), n + 1
-        if state is None:
-            slots, n = self.slots.unsqueeze(0).expand(batch, -1, -1), 0
-        else:
-            slots, n = state
-        att = self.write(slots, tokens)
-        cand = torch.tanh(self.cand(att))
-        g = torch.sigmoid(self.gate(torch.cat([slots, cand], -1)))
-        return ((1 - g) * slots + g * cand).float(), n + 1
+            return self._advance_fifo(state, tokens, batch_size)
+        return self._advance_gated_slots(state, tokens, batch_size)
 
-    def _run(self, features: Tensor, state: TemporalState, grid: tuple[int, int] | None,
-             incoming: list[Tensor] | None = None):
+    def _apply_readout(self, tokens: Tensor, reads: list[tuple[Tensor, Tensor] | None]) -> Tensor:
+        """Apply cross-attention readout on frames with available memory; cold-start frames pass through."""
+        batch_size, seq_len, token_len, embed_dim = tokens.shape
+        start = next((idx for idx, read in enumerate(reads) if read is not None), seq_len)
+        if start == seq_len:
+            return tokens
+        active_steps = seq_len - start
+        active_reads = [read for read in reads[start:] if read is not None]
+        memory = torch.stack([read[0] for read in active_reads], dim=1).flatten(0, 1)
+        valid_mask = (
+            torch.stack([read[1] for read in active_reads])
+            .unsqueeze(0)
+            .expand(batch_size, -1, -1)
+            .reshape(batch_size * active_steps, MEM)
+        )
+        adapted_tokens = self.reader(tokens[:, start:].flatten(0, 1), memory, valid_mask).reshape(
+            batch_size, active_steps, token_len, embed_dim
+        )
+        if start == 0:
+            return adapted_tokens
+        return torch.cat([tokens[:, :start], adapted_tokens], dim=1)
+
+    def _run(
+        self,
+        features: Tensor,
+        state: TemporalState,
+        grid: tuple[int, int] | None,
+        incoming: list[Tensor] | None = None,
+    ) -> tuple[Tensor, TemporalState]:
         """features [B,T,L,D] -> final tokens [B,T,L,D], state after the T frames."""
-        b, t_len, length, d = features.shape
-        h, w = self._grid(length, grid)
-        rope = self._rope(h, w)
-        features = features.to(self.reader.q.weight.dtype)
+        batch_size, seq_len, token_len, embed_dim = features.shape
+        grid_h, grid_w = self._grid(token_len, grid)
+        rope = self._rope(grid_h, grid_w)
+        features = features.to(self._dtype)
         if self.mode == "late":
             with torch.no_grad():
-                src = self._tail(features.flatten(0, 1), rope).reshape(b, t_len, length, d)
+                source_tokens = self._tail(features.flatten(0, 1), rope).reshape(
+                    batch_size, seq_len, token_len, embed_dim
+                )
         else:
-            src = features
+            source_tokens = features
 
         # Recurrence first (cheap): memory seen at frame t is the state after frames < t.
-        reads = []
-        for t in range(t_len):
-            reads.append(self._read(state, b))
+        reads: list[tuple[Tensor, Tensor] | None] = []
+        for step in range(seq_len):
+            reads.append(self._read(state, batch_size))
             if incoming is not None:
-                incoming.append(torch.zeros_like(self.slots).expand(b, -1, -1) if state is None else state[0])
-            state = self._advance(state, src[:, t], b)
+                incoming.append(
+                    torch.zeros_like(self.slots).expand(batch_size, -1, -1) if state is None else state[0]
+                )
+            state = self._advance(state, source_tokens[:, step], batch_size)
 
-        # Frames without history (cold start) skip the readout, so they equal the frozen baseline exactly.
-        start = next((i for i, r in enumerate(reads) if r is not None), t_len)
-        x = src
-        if start < t_len:
-            n = t_len - start
-            mem = torch.stack([r[0] for r in reads[start:]], 1).flatten(0, 1)
-            mask = torch.stack([r[1] for r in reads[start:]]).unsqueeze(0).expand(b, -1, -1).reshape(b * n, MEM)
-            adapted = self.reader(src[:, start:].flatten(0, 1), mem, mask).reshape(b, n, length, d)
-            x = adapted if start == 0 else torch.cat([src[:, :start], adapted], 1)
-
+        adapted_tokens = self._apply_readout(source_tokens, reads)
         if self.mode == "late":
-            return x, state
-        return self._tail(x.flatten(0, 1), rope).reshape(b, t_len, length, d), state
+            return adapted_tokens, state
+        final_tokens = self._tail(adapted_tokens.flatten(0, 1), rope).reshape(
+            batch_size, seq_len, token_len, embed_dim
+        )
+        return final_tokens, state
 
-    def _sequence(self, features: Tensor, state: TemporalState, grid):
+    def _sequence(
+        self, features: Tensor, state: TemporalState, grid: tuple[int, int] | None
+    ) -> tuple[Tensor, Tensor, Tensor, TemporalState]:
         tokens, state = self._run(features, state, grid)
-        cls, patches = tokens[:, :, 0], tokens[:, :, 1 + self.n_storage :]
+        cls, patches = self._split_tokens(tokens)
         return cls, patches, self.head(cls, patches), state
 
     def forward_cached(self, features: Tensor, *, grid: tuple[int, int] | None = None) -> Tensor:
@@ -282,27 +338,31 @@ class TemporalEncoder(nn.Module):
         Channels: bearing (radians, raw), range/20 (raw), confidence (logit)."""
         return self._sequence(features, None, grid)[2]
 
-    def supervised_cached(self, features: Tensor, *, grid: tuple[int, int]):
+    def supervised_cached(self, features: Tensor, *, grid: tuple[int, int]) -> tuple[Tensor, Tensor]:
         """Predictions and incoming recurrent slots at every frame, for auxiliary supervision."""
         if self.mode not in ("inside", "late"):
             raise ValueError("slot supervision requires recurrent state")
-        incoming = []
+        incoming: list[Tensor] = []
         tokens, _ = self._run(features, None, grid, incoming)
-        return self.head(tokens[:, :, 0], tokens[:, :, 1 + self.n_storage :]), torch.stack(incoming, dim=1)
+        cls, patches = self._split_tokens(tokens)
+        return self.head(cls, patches), torch.stack(incoming, dim=1)
 
     def prefix_memory(self, features: Tensor) -> Tensor:
         """Incoming state [B,T,16,width] without the visual readout, for inside and FIFO modes."""
         if self.mode not in ("inside", "fifo"):
             raise ValueError("prefix_memory requires a prefix-based writer")
-        features = features.to(self.reader.q.weight.dtype)
-        state = None
-        incoming = []
+        features = features.to(self._dtype)
+        state: TemporalState = None
+        incoming: list[Tensor] = []
         for frame in features.unbind(dim=1):
-            incoming.append(frame.new_zeros(len(frame), MEM, self.width) if state is None else state[0])
-            state = self._advance(state, frame, len(frame))
+            batch_size = len(frame)
+            incoming.append(frame.new_zeros(batch_size, MEM, self.width) if state is None else state[0])
+            state = self._advance(state, frame, batch_size)
         return torch.stack(incoming, dim=1)
 
-    def step_cached(self, features: Tensor, state: TemporalState, *, grid: tuple[int, int] | None = None):
+    def step_cached(
+        self, features: Tensor, state: TemporalState, *, grid: tuple[int, int] | None = None
+    ) -> tuple[Tensor, Tensor, Tensor, TemporalState]:
         """One frame: prefix features [B,L,D], state None (cold) or the previous returned state.
 
         Returns (cls [B,D], patches [B,P,D], prediction [B,3], state). Pass ``state=None`` to start a sequence.
