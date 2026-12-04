@@ -20,6 +20,23 @@ import torch
 TEMPERATURE = 0.1
 STALENESS = 0.3
 SCORE_EMA = 0.5                  # weight of a rollout's new score for an entry it visited
+NO_OVERRIDE = -1                 # next_catalog value that leaves an environment on the curriculum
+UNSCORED = -1.0                  # sort key that places ineligible entries below every real score
+
+
+def rank_weights(score, eligible):
+    """P ∝ rank^(-1/TEMPERATURE) over the eligible entries (rank 1 = highest score), zero elsewhere."""
+    keys = torch.where(eligible, score, torch.full_like(score, UNSCORED))
+    rank = torch.empty_like(keys)
+    rank[keys.argsort(descending=True)] = torch.arange(1, keys.numel() + 1, device=keys.device, dtype=keys.dtype)
+    weights = torch.where(eligible, rank.pow(-1.0 / TEMPERATURE), torch.zeros_like(score))
+    return weights / weights.sum()
+
+
+def staleness_weights(rollouts_since, eligible, fallback):
+    """P ∝ rollouts since each eligible entry was last replayed; ``fallback`` when none is stale yet."""
+    stale = torch.where(eligible, rollouts_since.clamp_min(0), torch.zeros_like(rollouts_since))
+    return stale / stale.sum() if bool(stale.sum() > 0) else fallback
 
 
 class HardEpisodes:
@@ -43,17 +60,10 @@ class HardEpisodes:
     def priorities(self):
         """Sampling weights over the catalogue (zero for unscored or unsolvable entries)."""
         eligible = self.scored & self.solvable
-        weights = torch.zeros_like(self.score)
         if not bool(eligible.any()):
-            return weights
-        scores = torch.where(eligible, self.score, torch.full_like(self.score, -1.0))
-        rank = torch.empty_like(scores)
-        rank[scores.argsort(descending=True)] = torch.arange(1, scores.numel() + 1, device=scores.device,
-                                                              dtype=scores.dtype)
-        by_score = torch.where(eligible, rank.pow(-1.0 / TEMPERATURE), weights)
-        stale = torch.where(eligible, (self.rollouts - self.last_replayed).clamp_min(0), weights)
-        by_score = by_score / by_score.sum()
-        by_staleness = stale / stale.sum() if bool(stale.sum() > 0) else by_score
+            return torch.zeros_like(self.score)
+        by_score = rank_weights(self.score, eligible)
+        by_staleness = staleness_weights(self.rollouts - self.last_replayed, eligible, by_score)
         return (1 - STALENESS) * by_score + STALENESS * by_staleness
 
     def propose(self):
@@ -66,7 +76,7 @@ class HardEpisodes:
         draws = torch.multinomial(weights, self.count, replacement=True, generator=self.generator)
         self.last_replayed[draws] = float(self.rollouts)
         envs = torch.randperm(self.env.n, device=self.env.device, generator=self.generator)[:self.count]
-        wanted = torch.full((self.env.n,), -1, dtype=torch.int32, device=self.env.device)
+        wanted = torch.full((self.env.n,), NO_OVERRIDE, dtype=torch.int32, device=self.env.device)
         wanted[envs] = draws.to(torch.int32)
         self.env.next_catalog.copy_(wanted)
 
@@ -80,13 +90,14 @@ class HardEpisodes:
     def update_scores(self, advantages, entries, goal):
         """advantages, entries [T, n] (unnormalized GAE and each step's catalog entry), goal [T, n]
         bool: fold this rollout's positive value loss into the entries it visited."""
-        weight = goal.float()
-        total = torch.zeros_like(self.score).index_add_(0, entries.flatten(), (advantages.clamp_min(0) * weight).flatten())
-        steps = torch.zeros_like(self.score).index_add_(0, entries.flatten(), weight.flatten())
+        visit = goal.float()
+        flat_entries = entries.flatten()
+        total = torch.zeros_like(self.score).index_add_(0, flat_entries, (advantages.clamp_min(0) * visit).flatten())
+        steps = torch.zeros_like(self.score).index_add_(0, flat_entries, visit.flatten())
         visited = steps > 0
         fresh = total / steps.clamp_min(1)
-        self.score.copy_(torch.where(visited & self.scored, (1 - SCORE_EMA) * self.score + SCORE_EMA * fresh,
-                                     torch.where(visited, fresh, self.score)))
+        smoothed = (1 - SCORE_EMA) * self.score + SCORE_EMA * fresh
+        self.score.copy_(torch.where(visited & self.scored, smoothed, torch.where(visited, fresh, self.score)))
         self.scored |= visited
 
     def state(self):

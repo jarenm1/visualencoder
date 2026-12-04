@@ -16,10 +16,9 @@ import torch
 
 from .curriculum import BUCKETS, fixed_lanes
 from .model import NDC_LANES, VISIBLE_LANE, TargetSaliency, saliency_loss, saliency_targets
-from .native import DIAGNOSTICS_WIDTH, PRIVILEGED_WIDTH
+from .native import DIAGNOSTICS_WIDTH, PATCH, PRIVILEGED_WIDTH
 from .stats import auroc, average_precision
 
-PATCH = 16
 ENCODE_CHUNK = 256
 BUCKET_LANE = 15
 CLASS_LANE = 14  # layout class index of the target object
@@ -155,20 +154,31 @@ def predict(saliency, encoded, width, height):
             "class": encoded.diagnostics[:, CLASS_LANE].round().long().tolist()}
 
 
+def _select(values, mask):
+    return [value for value, keep in zip(values, mask) if keep]
+
+
+def _select_visible(values, mask, visible):
+    """Masked frames where the target was visible: pixel errors and hit flags exist only there."""
+    return [value for value, keep, seen in zip(values, mask, visible) if keep and seen]
+
+
+def _mean(values):
+    return (sum(values) / len(values)) if values else None
+
+
 def _group(prediction, mask):
-    logits = [value for value, keep in zip(prediction["logit"], mask) if keep]
-    visible = [value for value, keep in zip(prediction["visible"], mask) if keep]
-    errors = [value for value, keep, seen in zip(prediction["error_px"], mask, prediction["visible"])
-              if keep and seen]
-    hits = [value for value, keep, seen in zip(prediction["hit"], mask, prediction["visible"]) if keep and seen]
-    near = [value for value, keep, seen in zip(prediction["near"], mask, prediction["visible"]) if keep and seen]
-    on = [value for value, keep, seen in zip(prediction["on_target"], mask, prediction["visible"]) if keep and seen]
-    result = {"frames": len(logits), "visible_fraction": (sum(visible) / len(visible)) if visible else None,
+    visible_flags = prediction["visible"]
+    logits = _select(prediction["logit"], mask)
+    visible = _select(visible_flags, mask)
+    errors = _select_visible(prediction["error_px"], mask, visible_flags)
+    hits = _select_visible(prediction["hit"], mask, visible_flags)
+    near = _select_visible(prediction["near"], mask, visible_flags)
+    on = _select_visible(prediction["on_target"], mask, visible_flags)
+    result = {"frames": len(logits), "visible_fraction": _mean(visible),
               "visibility_auroc": auroc(logits, visible), "visibility_ap": average_precision(logits, visible),
               "visible_frames": len(errors),
-              "on_target": (sum(on) / len(on)) if on else None,
-              "patch_accuracy": (sum(hits) / len(hits)) if hits else None,
-              "within_one_patch": (sum(near) / len(near)) if near else None}
+              "on_target": _mean(on), "patch_accuracy": _mean(hits), "within_one_patch": _mean(near)}
     if errors:
         ordered = sorted(errors)
         result["error_px_mean"] = sum(errors) / len(errors)
