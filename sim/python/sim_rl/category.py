@@ -29,29 +29,36 @@ def category_references(env):
     return CategoryReferences(rows["meta"][:, 0].astype(np.int64), layout, env.device)
 
 
+def group_by_type(entry_type, type_count):
+    """Entries sorted by type, each type's start offset in that order and its entry count."""
+    order = np.argsort(entry_type, kind="stable")
+    counts = np.bincount(entry_type, minlength=type_count)
+    first = np.concatenate(([0], np.cumsum(counts)[:-1]))
+    return order, first, counts
+
+
 class CategoryReferences:
     def __init__(self, entry_objects, layout, device):
         """``entry_objects``: layout object index of every catalog entry (verifier.catalog_entries)."""
-        assets = {}
-        object_type = np.array([assets.setdefault(o["asset"], len(assets)) for o in layout])
+        asset_ids = {}
+        object_type = np.array([asset_ids.setdefault(obj["asset"], len(asset_ids)) for obj in layout])
         entry_objects = np.asarray(entry_objects, np.int64)
         entry_type = object_type[entry_objects]
-        order = np.argsort(entry_type, kind="stable")
-        counts = np.bincount(entry_type, minlength=len(assets))
+        order, first, counts = group_by_type(entry_type, len(asset_ids))
         self.objects = torch.as_tensor(entry_objects, device=device)
         self.types = torch.as_tensor(entry_type, device=device)
         self.members = torch.as_tensor(order, device=device)
-        self.first = torch.as_tensor(np.concatenate(([0], np.cumsum(counts)[:-1])), device=device)
+        self.first = torch.as_tensor(first, device=device)
         self.count = torch.as_tensor(counts, device=device)
 
     def alternate(self, index, generator=None):
         """Per catalog entry in ``index``: an entry whose target is another object of the same type
         (the entry itself when the type has a single object)."""
         group = self.types[index]
-        pick = index.clone()
+        picked = index.clone()
         for _ in range(RETRIES):
-            draw = torch.rand(index.shape, device=index.device, generator=generator)
-            offset = (draw * self.count[group]).long().clamp_max(self.count[group] - 1)
+            uniform = torch.rand(index.shape, device=index.device, generator=generator)
+            offset = (uniform * self.count[group]).long().clamp_max(self.count[group] - 1)
             candidate = self.members[self.first[group] + offset]
-            pick = torch.where(self.objects[pick] == self.objects[index], candidate, pick)
-        return torch.where(self.objects[pick] != self.objects[index], pick, index)
+            picked = torch.where(self.objects[picked] == self.objects[index], candidate, picked)
+        return torch.where(self.objects[picked] != self.objects[index], picked, index)

@@ -32,11 +32,10 @@ from visenc.models import load_encoder
 
 from .artifacts import emit, sha256
 from .checkpoints import load_checkpoint
-from .finetune import (BACKBONE_WEIGHT_DECAY, GRAD_CLIP, HEAD_WEIGHT_DECAY, LOG_EVERY, anchor_batch, image_array,
-                       last_block_modules, log_line, open_student, save_student, warmup_cosine)
+from .finetune import (BACKBONE_WEIGHT_DECAY, GRAD_CLIP, HEAD_WEIGHT_DECAY, LOG_EVERY, SALIENCY_GRID, anchor_batch,
+                       image_array, last_block_modules, log_line, open_student, save_student, warmup_cosine)
 from .model import GOAL_POOL, PatchMatchSaliency, TargetSaliency, goal_tokens, saliency_loss, saliency_targets
 
-GRID = (15, 20)
 TOKEN_CHUNK = 128
 PROBE_WEIGHT_DECAY = 1e-4
 CONFUSION_EVAL_BATCH = 256
@@ -81,7 +80,7 @@ def goal_embedding(backbone, goals):
 
 def frame_outcomes(logits, privileged):
     """Per frame: target visible, peak patch on the target, P(in view) < 0.5 (bool [N] each)."""
-    _, visible, on_target = saliency_targets(privileged, *GRID)
+    _, visible, on_target = saliency_targets(privileged, *SALIENCY_GRID)
     hit = on_target.gather(1, logits[:, :-1].argmax(-1, keepdim=True)).squeeze(-1)
     absent_ok = logits.softmax(-1)[:, -1] > 0.5
     return visible, hit, absent_ok
@@ -136,7 +135,7 @@ def evaluate(backbone, saliency, data, device, batch_size=64):
 
 def load_policy_saliency(path, token_dim, goal_dim, allow_task_transfer):
     saved = load_checkpoint(path, for_task_transfer=allow_task_transfer)
-    saliency = TargetSaliency(token_dim, goal_dim, *GRID)
+    saliency = TargetSaliency(token_dim, goal_dim, *SALIENCY_GRID)
     state = {key.removeprefix("attention."): value for key, value in saved["model"].items()
              if key.startswith("attention.")}
     saliency.load_state_dict(state)
@@ -167,7 +166,7 @@ def training_loss(student, saliency, teacher, frames, goals, privileged, anchors
             t_cls, t_patch = F.normalize(t_cls.float(), dim=-1), F.normalize(t_patch.float(), dim=-1)
         s_cls, s_patch = student(anchors)
     _, logits = saliency(goal.float(), cls, tokens)
-    loss_saliency, accuracy = saliency_loss(logits.float(), privileged, *GRID)
+    loss_saliency, accuracy = saliency_loss(logits.float(), privileged, *SALIENCY_GRID)
     loss_anchor = cosine_loss(s_cls, t_cls) + cosine_loss(s_patch, t_patch)
     return loss_saliency + anchor_weight * loss_anchor, loss_saliency, loss_anchor, accuracy
 
@@ -281,7 +280,7 @@ def encode_all(encoder, data, device):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             cls, patches = encode(encoder, goals)
         vectors.append(torch.cat((cls, patches.mean(1)), dim=-1).float())
-        matches.append(goal_tokens(cls, patches, *GRID).to(torch.bfloat16))
+        matches.append(goal_tokens(cls, patches, *SALIENCY_GRID).to(torch.bfloat16))
     return cls_all, tokens_all, torch.cat(vectors), torch.cat(matches)
 
 
@@ -298,7 +297,7 @@ def fit_saliency_head(head, dim, encoded, goal_index, privileged, args, device):
     """A fresh saliency head of the given kind trained on the mined training split. The seed and
     schedule are shared by every encoder, so only the encoder differs."""
     torch.manual_seed(args.seed)
-    saliency = (TargetSaliency(dim, 2 * dim, *GRID) if head == "global" else PatchMatchSaliency(dim, *GRID)).to(device)
+    saliency = (TargetSaliency(dim, 2 * dim, *SALIENCY_GRID) if head == "global" else PatchMatchSaliency(dim, *SALIENCY_GRID)).to(device)
     optimizer = torch.optim.Adam(saliency.parameters(), lr=args.learning_rate, weight_decay=PROBE_WEIGHT_DECAY)
     order_generator = torch.Generator(device=device).manual_seed(args.seed)
     for _ in range(args.epochs):
@@ -307,7 +306,7 @@ def fit_saliency_head(head, dim, encoded, goal_index, privileged, args, device):
             ids = order[begin:begin + args.batch_size]
             goal = encoded.vectors[goal_index[ids]] if head == "global" else encoded.matches[goal_index[ids]]
             _, logits = saliency(goal, encoded.cls[ids], encoded.tokens[ids])
-            loss, _ = saliency_loss(logits, privileged[ids], *GRID)
+            loss, _ = saliency_loss(logits, privileged[ids], *SALIENCY_GRID)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()

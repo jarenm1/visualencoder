@@ -15,6 +15,7 @@ BACKBONE_WEIGHT_DECAY = 0.05
 GRAD_CLIP = 1.0
 DECAY_FLOOR = 0.1               # the cosine schedule ends at this fraction of each base learning rate
 LOG_EVERY = 50                  # training steps between logged losses
+SALIENCY_GRID = (15, 20)        # patch grid passed to saliency_targets (failures.py and posttrain.py)
 
 
 def image_array(path, limit=None):

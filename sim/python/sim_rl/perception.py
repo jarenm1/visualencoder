@@ -37,6 +37,14 @@ GROUND_FAR = 120.0               # metres: rays above the horizon or beyond this
 HEIGHT_SCALE = 10.0              # native sensor 9 normalisation
 # Exploratory commands: Ornstein-Uhlenbeck on [forward, right, up, yaw] with a forward bias.
 OU_THETA, OU_SIGMA, OU_BIAS = 0.15, 0.35, (0.35, 0.0, 0.05, 0.0)
+HEAD_WIDTH = 192                 # trunk width of PatchHeads
+CONTEXT_DILATION = 2             # dilation (and matching padding) of the second trunk layer
+HEAD_WEIGHT_DECAY = 1e-4
+MIN_HEIGHT_M = 0.1               # altimeter floor before a ground distance is divided by the ray's slope
+GROUND_ELEVATION_EPS = 1e-3      # rays whose elevation is below minus this reach the ground
+DISTANCE_FLOOR_M = 0.5           # ground distance clamp for rays that reach the ground
+DEPTH_FLOOR_M = 1e-3             # log floor for ground-truth depth in the training loss
+DEPTH_THRESHOLD = 1.25           # delta accuracy: max(pred / true, true / pred) below this counts as correct
 
 
 def patch_rays(grid_h, grid_w, camera, device):
@@ -57,10 +65,10 @@ def ground_prior(proprio, rays):
     """[n, P, PRIOR_WIDTH] from the drone's own sensors: each ray's planar distance to the ground plane
     below (altimeter height, gravity direction), its elevation, and whether it reaches the ground."""
     up = F.normalize(-proprio[:, 0:3], dim=-1)
-    height = (proprio[:, 9] * HEIGHT_SCALE).clamp_min(0.1)
+    height = (proprio[:, 9] * HEIGHT_SCALE).clamp_min(MIN_HEIGHT_M)
     elevation = rays @ up.T                                        # [P, n]: ray . up per frame
-    down = (elevation < -1e-3).T
-    distance = (height[:, None] / (-elevation.T).clamp_min(1e-3)).clamp(0.5, GROUND_FAR)
+    down = (elevation < -GROUND_ELEVATION_EPS).T
+    distance = (height[:, None] / (-elevation.T).clamp_min(GROUND_ELEVATION_EPS)).clamp(DISTANCE_FLOOR_M, GROUND_FAR)
     distance = torch.where(down, distance, torch.full_like(distance, GROUND_FAR))
     return torch.stack((distance.log() / math.log(GROUND_FAR), elevation.T, down.float()), -1)
 
@@ -118,12 +126,12 @@ class PatchHeads(nn.Module):
     """Per-patch log depth, "has geometry" logit and object-class logits from the token grid and the
     per-patch ground prior (1x1 projection, two 3x3 context layers, the second dilated)."""
 
-    def __init__(self, dim, grid_h, grid_w, width=192):
+    def __init__(self, dim, grid_h, grid_w, width=HEAD_WIDTH):
         super().__init__()
         self.grid_h, self.grid_w = grid_h, grid_w
         self.trunk = nn.Sequential(nn.Conv2d(dim + PRIOR_WIDTH, width, 1), nn.GELU(),
                                    nn.Conv2d(width, width, 3, padding=1), nn.GELU(),
-                                   nn.Conv2d(width, width, 3, padding=2, dilation=2), nn.GELU())
+                                   nn.Conv2d(width, width, 3, padding=CONTEXT_DILATION, dilation=CONTEXT_DILATION), nn.GELU())
         self.depth = nn.Conv2d(width, 2, 1)
         self.classes = nn.Conv2d(width, len(CLASSES), 1)
 
@@ -145,9 +153,10 @@ class PatchHeads(nn.Module):
 
 def head_loss(heads, tokens, prior, depth, classes):
     log_depth, geometry, logits = heads(tokens, prior)
-    has = depth > 0
-    depth_loss = (log_depth - depth.clamp_min(1e-3).log()).abs()[has].mean() if has.any() else log_depth.sum() * 0
-    return (depth_loss + F.binary_cross_entropy_with_logits(geometry, has.float())
+    has_geometry = depth > 0
+    depth_loss = ((log_depth - depth.clamp_min(DEPTH_FLOOR_M).log()).abs()[has_geometry].mean()
+                  if has_geometry.any() else log_depth.sum() * 0)
+    return (depth_loss + F.binary_cross_entropy_with_logits(geometry, has_geometry.float())
             + F.cross_entropy(logits.flatten(0, 1), classes.flatten()))
 
 
@@ -160,42 +169,55 @@ def encode(features, images):
     return tokens
 
 
+def depth_scores(predicted, truth, has_geometry, valid):
+    """Depth abs-rel and delta accuracy over the patches with ground-truth geometry (``valid``), and
+    geometry accuracy over every patch."""
+    ratio = predicted[valid] / truth[valid]
+    return {
+        "depth_abs_rel": ((predicted[valid] - truth[valid]).abs() / truth[valid]).mean().item(),
+        "depth_delta_1.25": (torch.maximum(ratio, 1 / ratio) < DEPTH_THRESHOLD).float().mean().item(),
+        "geometry_accuracy": (has_geometry == valid).float().mean().item(),
+    }
+
+
+def class_scores(predicted, truth):
+    """Per-class IoU (None where a class is absent from both), its mean over present classes, and the
+    vehicle recall and precision."""
+    iou = {}
+    for index, name in enumerate(CLASSES):
+        p, t = predicted == index, truth == index
+        union = (p | t).sum().item()
+        iou[name] = (p & t).sum().item() / union if union else None
+    vehicle = CLASSES.index("vehicle")
+    vehicle_p, vehicle_t = predicted == vehicle, truth == vehicle
+    present = [value for value in iou.values() if value is not None]
+    return {
+        "class_iou": iou,
+        "class_miou": sum(present) / len(present),
+        "vehicle_recall": ((vehicle_p & vehicle_t).sum() / vehicle_t.sum().clamp_min(1)).item(),
+        "vehicle_precision": ((vehicle_p & vehicle_t).sum() / vehicle_p.sum().clamp_min(1)).item(),
+    }
+
+
 @torch.no_grad()
 def evaluate(heads, tokens, frames):
-    """Depth: abs-rel and delta<1.25 on patches with geometry, geometry accuracy; classes: per-class
-    IoU, mIoU, and vehicle patch recall/precision."""
-    depth_rows, has_rows, class_rows = [], [], []
+    """Depth, geometry and class metrics of ``heads`` on labelled frames."""
+    depth_rows, geometry_rows, class_rows = [], [], []
     for begin in range(0, tokens.shape[0], ENCODE_CHUNK):
         log_depth, geometry, logits = heads(tokens[begin:begin + ENCODE_CHUNK], frames.prior[begin:begin + ENCODE_CHUNK])
         depth_rows.append(log_depth.exp())
-        has_rows.append(geometry > 0)
+        geometry_rows.append(geometry > 0)
         class_rows.append(logits.argmax(-1))
-    predicted, has, label = torch.cat(depth_rows), torch.cat(has_rows), torch.cat(class_rows)
-    truth = frames.depth
-    valid = truth > 0
-    ratio = predicted[valid] / truth[valid]
-    iou = {}
-    for index, name in enumerate(CLASSES):
-        p, t = label == index, frames.classes == index
-        union = (p | t).sum().item()
-        iou[name] = (p & t).sum().item() / union if union else None
-    vehicle_p, vehicle_t = label == CLASSES.index("vehicle"), frames.classes == CLASSES.index("vehicle")
-    return {
-        "depth_abs_rel": ((predicted[valid] - truth[valid]).abs() / truth[valid]).mean().item(),
-        "depth_delta_1.25": (torch.maximum(ratio, 1 / ratio) < 1.25).float().mean().item(),
-        "geometry_accuracy": (has == valid).float().mean().item(),
-        "class_iou": iou,
-        "class_miou": sum(v for v in iou.values() if v is not None) / sum(v is not None for v in iou.values()),
-        "vehicle_recall": ((vehicle_p & vehicle_t).sum() / vehicle_t.sum().clamp_min(1)).item(),
-        "vehicle_precision": ((vehicle_p & vehicle_t).sum() / vehicle_p.sum().clamp_min(1)).item(),
-        "frames": tokens.shape[0],
-    }
+    predicted, has_geometry, label = torch.cat(depth_rows), torch.cat(geometry_rows), torch.cat(class_rows)
+    valid = frames.depth > 0
+    return {**depth_scores(predicted, frames.depth, has_geometry, valid), **class_scores(label, frames.classes),
+            "frames": tokens.shape[0]}
 
 
 def train_heads(tokens, frames, grid, epochs, batch_size, learning_rate, seed):
     torch.manual_seed(seed)
     heads = PatchHeads(tokens.shape[-1], *grid).to(tokens.device)
-    optimizer = torch.optim.AdamW(heads.parameters(), lr=learning_rate, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(heads.parameters(), lr=learning_rate, weight_decay=HEAD_WEIGHT_DECAY)
     steps = epochs * math.ceil(tokens.shape[0] / batch_size)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, learning_rate, total_steps=steps)
     generator = torch.Generator(device=tokens.device).manual_seed(seed)
@@ -211,33 +233,45 @@ def train_heads(tokens, frames, grid, epochs, batch_size, learning_rate, seed):
     return heads.eval()
 
 
-def perception_command(args, started):
-    from .features import FrozenFeatures
-    device = torch.device("cuda:0")
-    splits = {}
+def collect_splits(args):
+    """Labelled train and test frames, each from its own style and seed, and the patch grid."""
+    splits, grid = {}, None
     for name, style, seed, count in (("train", TRAIN_STYLE, args.seed, args.train_frames),
                                      ("test", TEST_STYLE, TEST_SEED, args.test_frames)):
         with CudaEnv(args.library, args.num_envs, seed, args.width, args.height, style, "velocity", args.city,
                      start_distance=tuple(args.start_distance)) as env, env.execution():
             splits[name] = collect_labelled(env, count, seed, args.stride, args.appearance)
             grid = (env.height // PATCH, env.width // PATCH)
+    return splits, grid
+
+
+def fit_and_score(spec, splits, grid, args, device):
+    """Train heads on one encoder's train frames, save them under ``args.out`` and score the test frames."""
+    from .features import FrozenFeatures
+    features = FrozenFeatures(spec, device, args.encoder_precision)
+    train_tokens = encode(features, splits["train"].images)
+    heads = train_heads(train_tokens, splits["train"], grid, args.epochs, args.batch_size, args.learning_rate,
+                        args.seed)
+    del train_tokens
+    metrics = evaluate(heads, encode(features, splits["test"].images), splits["test"])
+    name = str(features.spec).removeprefix("run:runs/").replace(":", "-").replace("/", "-")
+    torch.save({"state_dict": heads.state_dict(), "encoder": features.spec, "encoder_fingerprint": features.fingerprint,
+                "preprocessing": features.preprocessing, "grid": grid, "classes": CLASSES},
+               args.out / f"{name}.pt")
+    print(json.dumps({features.spec: metrics}), flush=True)
+    return features.spec, metrics
+
+
+def perception_command(args, started):
+    device = torch.device("cuda:0")
+    splits, grid = collect_splits(args)
     print(json.dumps({"collected": {k: v.images.shape[0] for k, v in splits.items()},
                       "seconds": round(time.monotonic() - started, 1)}), flush=True)
     args.out.mkdir(parents=True, exist_ok=True)
     results = {}
     for spec in args.encoders:
-        features = FrozenFeatures(spec, device, args.encoder_precision)
-        train_tokens = encode(features, splits["train"].images)
-        heads = train_heads(train_tokens, splits["train"], grid, args.epochs, args.batch_size, args.learning_rate,
-                            args.seed)
-        del train_tokens
-        results[features.spec] = evaluate(heads, encode(features, splits["test"].images), splits["test"])
-        name = str(features.spec).removeprefix("run:runs/").replace(":", "-").replace("/", "-")
-        torch.save({"state_dict": heads.state_dict(), "encoder": features.spec, "encoder_fingerprint": features.fingerprint,
-                    "preprocessing": features.preprocessing, "grid": grid, "classes": CLASSES},
-                   args.out / f"{name}.pt")
-        print(json.dumps({features.spec: results[features.spec]}), flush=True)
-        del features, heads
+        key, metrics = fit_and_score(spec, splits, grid, args, device)
+        results[key] = metrics
         torch.cuda.empty_cache()
     emit({"train_frames": args.train_frames, "test_frames": args.test_frames, "stride": args.stride,
           "start_distance": args.start_distance, "appearance": args.appearance, "epochs": args.epochs,

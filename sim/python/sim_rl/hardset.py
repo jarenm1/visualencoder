@@ -28,7 +28,8 @@ from .evaluation import evaluate
 
 FAR_M = 40.0
 LOOK_ALIKE_M = 15.0
-HIDDEN = 2
+HIDDEN = 2                       # visibility bucket of a hidden start
+VISIBILITY_BUCKETS = 3
 # name -> (entry filter, evaluate() hint keywords)
 COHORTS = {
     "standard_no_hint": ("all", {"no_gps": 1.0}),
@@ -43,33 +44,47 @@ COHORTS = {
 }
 
 
+def look_alike_entries(solvable, objects, layout):
+    """Per catalogue entry: whether a same-class object lies within LOOK_ALIKE_M of its target box.
+
+    ``objects``: layout index of each entry's target. The gap is the box-to-box distance.
+    """
+    box_min = np.array([obj["min"] for obj in layout])
+    box_max = np.array([obj["max"] for obj in layout])
+    classes = np.array([obj["class"] for obj in layout])
+    look_alike = np.zeros(len(solvable), bool)
+    for entry in np.flatnonzero(solvable):
+        target = objects[entry]
+        gap = np.linalg.norm(np.maximum(np.maximum(box_min - box_max[target], box_min[target] - box_max), 0), axis=-1)
+        same_class = (classes == classes[target]) & (gap <= LOOK_ALIKE_M)
+        same_class[target] = False
+        look_alike[entry] = same_class.any()
+    return look_alike
+
+
+def visibility_balanced(rng, solvable, bucket, count):
+    """``count`` entries with the visibility buckets in equal thirds, as the native uniform curriculum
+    samples them (88% of test entries are hidden starts, so this is not the entries' natural mix)."""
+    pools = [np.flatnonzero(solvable & (bucket == b)) for b in range(VISIBILITY_BUCKETS)]
+    shares = np.diff(np.linspace(0, count, VISIBILITY_BUCKETS + 1).round().astype(int))
+    picks = [rng.choice(pool, share, replace=len(pool) < share) for pool, share in zip(pools, shares)]
+    return rng.permutation(np.concatenate(picks)).astype(np.int32)
+
+
 def cohort_entries(labels, layout, count, seed):
     """name -> int32 [count] catalogue indices (sampled with replacement when a cohort is smaller)."""
     solvable = labels["solvable"].numpy().astype(bool)
     start, center, half = (labels[key].numpy() for key in ("start", "center", "half"))
     bucket, objects = labels["meta"][:, 1].numpy().astype(int), labels["meta"][:, 0].numpy().astype(int)
     distance = np.linalg.norm(np.maximum(np.abs(start - center) - half, 0), axis=-1)
-    lo = np.array([o["min"] for o in layout]); hi = np.array([o["max"] for o in layout])
-    classes = np.array([o["class"] for o in layout])
-    look_alike = np.zeros(len(solvable), bool)
-    for entry in np.flatnonzero(solvable):
-        target = objects[entry]
-        gap = np.linalg.norm(np.maximum(np.maximum(lo - hi[target], lo[target] - hi), 0), axis=-1)
-        same = (classes == classes[target]) & (gap <= LOOK_ALIKE_M)
-        same[target] = False
-        look_alike[entry] = same.any()
+    look_alike = look_alike_entries(solvable, objects, layout)
     filters = {"all": solvable, "hidden": solvable & (bucket == HIDDEN), "far": solvable & (distance >= FAR_M),
                "hidden_far": solvable & (bucket == HIDDEN) & (distance >= FAR_M), "look_alike": solvable & look_alike}
     rng = np.random.default_rng(seed)
     chosen = {}
     for name, (kind, _) in COHORTS.items():
         if kind == "all":
-            # Visibility buckets in equal thirds, as the native uniform curriculum samples them (88%
-            # of test entries are hidden starts).
-            pools = [np.flatnonzero(solvable & (bucket == b)) for b in range(3)]
-            shares = np.diff(np.linspace(0, count, 4).round().astype(int))
-            picks = [rng.choice(pool, share, replace=len(pool) < share) for pool, share in zip(pools, shares)]
-            chosen[name] = rng.permutation(np.concatenate(picks)).astype(np.int32)
+            chosen[name] = visibility_balanced(rng, solvable, bucket, count)
         else:
             pool = np.flatnonzero(filters[kind])
             chosen[name] = rng.choice(pool, count, replace=len(pool) < count).astype(np.int32)

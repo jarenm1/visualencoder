@@ -29,6 +29,23 @@ GATE_M, GATE_PER_M = 3.0, 0.25
 CONFIRM_HITS = 3
 
 
+def frame_clusters(cloud, reach):
+    """Greedy clustering of one frame's patches: cloud [P, 2] ground positions, reach [P] metres.
+
+    Seeds at the first unassigned point and absorbs unassigned points within FRAME_MERGE_M. Returns
+    (centre [2], mean reach) per cluster of at least MIN_PATCHES patches.
+    """
+    clusters = []
+    unassigned = torch.ones(cloud.shape[0], dtype=torch.bool, device=cloud.device)
+    while bool(unassigned.any()):
+        seed = cloud[unassigned.nonzero()[0, 0]]
+        near = unassigned & ((cloud - seed).norm(dim=-1) <= FRAME_MERGE_M)
+        if int(near.sum()) >= MIN_PATCHES:
+            clusters.append((cloud[near].mean(0), float(reach[near].mean())))
+        unassigned &= ~near
+    return clusters
+
+
 class ObjectTracks:
     def __init__(self, n, device):
         self.n, self.device = n, device
@@ -49,31 +66,27 @@ class ObjectTracks:
         members [n, P] bool: patches of the tracked class with valid depth."""
         members = members & (ranges <= MAX_RANGE_M)
         for env in members.any(-1).nonzero().flatten().tolist():
-            cloud, reach = points[env, members[env]], ranges[env, members[env]]
-            # Greedy frame clustering: seed at the first unassigned point, absorb points within reach.
-            unassigned = torch.ones(cloud.shape[0], dtype=torch.bool, device=self.device)
-            while bool(unassigned.any()):
-                seed = cloud[unassigned.nonzero()[0, 0]]
-                near = unassigned & ((cloud - seed).norm(dim=-1) <= FRAME_MERGE_M)
-                if int(near.sum()) >= MIN_PATCHES:
-                    self._associate(env, cloud[near].mean(0), float(reach[near].mean()))
-                unassigned &= ~near
+            selected = members[env]
+            for centre, reach in frame_clusters(points[env, selected], ranges[env, selected]):
+                self._associate(env, centre, reach)
             self._merge(env)
 
     def _associate(self, env, centre, reach):
-        used, weight = int(self.used[env]), 1.0 / max(reach, 1.0)
+        """Fold one frame cluster into the nearest track whose gate contains it, else start a new track."""
+        used, observation_weight = int(self.used[env]), 1.0 / max(reach, 1.0)
         if used:
             distance = (self.position[env, :used] - centre).norm(dim=-1)
-            spread = torch.clamp(self.hits[env, :used] / self.weight[env, :used].clamp_min(1e-6), min=reach)
+            effective_range = torch.clamp(self.hits[env, :used] / self.weight[env, :used].clamp_min(1e-6), min=reach)
             best = int(distance.argmin())
-            if float(distance[best]) <= GATE_M + GATE_PER_M * float(spread[best]):
-                total = self.weight[env, best] + weight
-                self.position[env, best] = (self.position[env, best] * self.weight[env, best] + centre * weight) / total
+            if float(distance[best]) <= GATE_M + GATE_PER_M * float(effective_range[best]):
+                total = self.weight[env, best] + observation_weight
+                self.position[env, best] = (self.position[env, best] * self.weight[env, best]
+                                            + centre * observation_weight) / total
                 self.weight[env, best] = total
                 self.hits[env, best] += 1
                 return
         if used < CAPACITY:
-            self.position[env, used], self.weight[env, used], self.hits[env, used] = centre, weight, 1
+            self.position[env, used], self.weight[env, used], self.hits[env, used] = centre, observation_weight, 1
             self.used[env] = used + 1
 
     def _merge(self, env):
@@ -87,12 +100,12 @@ class ObjectTracks:
         if float(distance.min()) > GATE_M:
             return
         keep = torch.ones(used, dtype=torch.bool, device=self.device)
-        for a, b in (distance <= GATE_M).nonzero().tolist():
-            if a < b and keep[a] and keep[b]:
-                total = weight[a] + weight[b]
-                position[a] = (position[a] * weight[a] + position[b] * weight[b]) / total
-                weight[a], hits[a] = total, hits[a] + hits[b]
-                keep[b] = False
+        for left, right in (distance <= GATE_M).nonzero().tolist():
+            if left < right and keep[left] and keep[right]:
+                total = weight[left] + weight[right]
+                position[left] = (position[left] * weight[left] + position[right] * weight[right]) / total
+                weight[left], hits[left] = total, hits[left] + hits[right]
+                keep[right] = False
         count = int(keep.sum())
         self.position[env, :count] = position[keep]
         self.weight[env, :count] = weight[keep]
