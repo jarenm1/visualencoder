@@ -16,7 +16,7 @@ import numpy as np
 
 from visenc import explore as X
 from visenc.data import Split
-from visenc.real import EVAL_CLASSES, IGNORE
+from visenc.real import EVAL_CLASSES, IGNORE, select_sim_fit_indices
 
 FRAMES = [0, 30, 60]
 ENCODERS = {
@@ -25,16 +25,19 @@ ENCODERS = {
     "Ours: distillation": "run:runs/baseline",
     "Ours: + consistency": "run:runs/mean",
 }
+PATCH_GRID = (15, 20)  # patches per UAVid frame (rows, columns)
+PATCH_PX = 16  # upsampled size of one patch in the figure
+FIT_POSES = 1200  # sim poses used to fit each probe
+FIGURE_SCALE = 1.6
+FIGURE_DPI = 170
 
 rgb = np.load("data/uavid/val_rgb.npy")[FRAMES]
 frac = np.load("data/uavid/val_frac.npy")[FRAMES]
-truth = frac.argmax(-1).reshape(-1, 15, 20)
+truth = frac.argmax(-1).reshape(-1, *PATCH_GRID)
 palette = np.vstack([X.PALETTE, [[0, 0, 0]]]).astype(np.uint8)  # IGNORE (7) drawn black
 
 sim = Split(Path("data/eval-v2"))
-state = np.asarray(sim.state)
-outside = ~((state[:, 0] >= 0) & (state[:, 0] <= 245) & (state[:, 2] >= 0) & (state[:, 2] <= 245))
-fit = np.flatnonzero(outside[: int(0.8 * len(sim))])[:1200]
+fit = select_sim_fit_indices(sim, FIT_POSES)
 
 preds = {}
 for name, spec in ENCODERS.items():
@@ -46,11 +49,13 @@ for name, spec in ENCODERS.items():
     enc.release()
 
 
-def up(labels: np.ndarray) -> np.ndarray:
-    return palette[labels].repeat(16, 0).repeat(16, 1)
+def upsample_labels(labels: np.ndarray) -> np.ndarray:
+    return palette[labels].repeat(PATCH_PX, 0).repeat(PATCH_PX, 1)
 
 
-rows = [[rgb[i], up(truth[i]), *(up(preds[n][i]) for n in ENCODERS)] for i in range(len(FRAMES))]
-fig = X.grid(rows, [f"frame {k}" for k in range(1, len(FRAMES) + 1)], ["real image", "ground truth", *ENCODERS], scale=1.6)
-fig.savefig("report/figures/real.png", dpi=170, bbox_inches="tight")
+rows = [[rgb[i], upsample_labels(truth[i]), *(upsample_labels(preds[n][i]) for n in ENCODERS)]
+        for i in range(len(FRAMES))]
+fig = X.grid(rows, [f"frame {k}" for k in range(1, len(FRAMES) + 1)],
+             ["real image", "ground truth", *ENCODERS], scale=FIGURE_SCALE)
+fig.savefig("report/figures/real.png", dpi=FIGURE_DPI, bbox_inches="tight")
 print("wrote report/figures/real.png; ignore class id", IGNORE)

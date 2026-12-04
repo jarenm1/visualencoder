@@ -16,8 +16,7 @@ import numpy as np
 import pyray as rl
 
 from visenc.city import CityRenderer, Pose
-
-from .render_presentation import daylight, pose_at
+from visenc.replay_camera import daylight, pose_at
 
 
 def chase_at(eye: np.ndarray, target: np.ndarray) -> Pose:

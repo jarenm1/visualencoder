@@ -8,8 +8,7 @@ TEACHER=${TEACHER:-lingbot:large}
 STUDENT=${STUDENT:-lingbot:small}
 BATCH=${BATCH:-32}    # poses per step: ~1.6 GiB + 0.14 GiB/pose peak (32 -> ~6 GiB)
 STEPS=${STEPS:-10000} # loss plateaus around 10k steps (runs/own-pretrained log)
-# Spatial holdout: north-east quadrant never appears in training poses.
-REGION=(0 0 245 245)
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 [[ -d assets/city ]] || { scene/fetch_assets.sh && blender -b --python scene/build_city.py -- --assets assets/kenney --out assets/city; }
 # v2 data: training sees only "seen" appearances; eval adds "novel" views (held-out textures and lighting).
@@ -28,7 +27,7 @@ encoders=(pixels lingbot-random:small lingbot:small lingbot:large
 # Reference: the first run trained on v1 data, which included the now held-out textures.
 [[ -d runs/own-pretrained/student ]] && encoders+=(run:runs/own-pretrained)
 if hf download facebook/dinov3-vits16-pretrain-lvd1689m config.json >/dev/null 2>&1; then
-  encoders+=(hf:facebook/dinov3-vits16-pretrain-lvd1689m hf:facebook/dinov3-vitl16-pretrain-lvd1689m)
+  encoders+=(hf:facebook/dinov3-vits16-pretrain-lvd1689m "$DINOV3_L")
 fi
 
 visenc eval --data data/eval-v2 --heldout-region "${REGION[@]}" --out reports/baseline --encoders "${encoders[@]}"
