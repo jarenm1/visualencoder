@@ -1,4 +1,4 @@
-/* city-drone-goal-v4, C ABI v7.
+/* city-drone-goal-v5, C ABI v8.
  *
  * All tensor storage is CUDA device memory on the stream returned by
  * sim_env_stream(). Buffers are valid until sim_env_destroy(). Calls must be
@@ -14,13 +14,13 @@
 extern "C" {
 #endif
 
-#define SIM_ENV_ABI_VERSION 7
+#define SIM_ENV_ABI_VERSION 8
 
 /* Field identifiers for sim_env_buffer(). */
 enum sim_env_field {
     /* float32 [n, 3, H, W]: RGB observation, values in [0, 1]. */
     SIM_ENV_FIELD_RGB = 0,
-    /* float32 [n, 19]: proprioceptive sensors (see metadata "sensors"). */
+    /* float32 [n, 20]: proprioceptive sensors (see metadata "sensors"). */
     SIM_ENV_FIELD_SENSORS = 1,
     /* float32 [n]: reward of the transition just taken. */
     SIM_ENV_FIELD_REWARD = 2,

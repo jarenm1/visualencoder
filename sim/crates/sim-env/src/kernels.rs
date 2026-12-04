@@ -1,4 +1,4 @@
-//! CUDA kernels for city-drone-goal-v4 (ABI v7).
+//! CUDA kernels for the city-drone task; `task::TASK_NAME` and `task::ABI_VERSION` name the contract.
 //!
 //! Each env thread owns one environment `i`. It writes only drone body `i`, camera
 //! matrices `i`, and row `i` of every per-env field. The appearance kernel owns one
@@ -221,6 +221,7 @@ pub(crate) struct LabelArgs {
 pub(crate) mod device {
     use super::{Buffers, Config, EnvState, ImageArgs, LabelArgs, Lens, Look, OccupancyArgs};
     use crate::task::{
+        COVERAGE_WORDS, DIAG_HOLD_AT_END, DIAG_OBSERVED_AT_END, DIAG_OBSERVED_TILES, EPISODE_DIAGNOSTIC_DIM,
         APPEARANCE_SALT, CAMERA_FLOATS, COS_LANDING_TILT, CONTROL_RATES, DIAGNOSTIC_DIM, DISTRICT_MARGIN,
         EVENT_CRASH, EVENT_OOB, HEIGHT_SCALE, HINT_COARSE, HINT_COARSE_RADIUS, HINT_NONE, HINT_PRECISE,
         HINT_PRECISE_RADIUS, HINT_VERTICAL, HINT_WRONG, HINT_WRONG_ERROR, LABEL_CELL, LABEL_MARGIN,
@@ -241,6 +242,23 @@ pub(crate) mod device {
         box_anchor, box_distance, camera_basis, segment_box_entry,
     };
     use sim_state::drone::{goal_reward, hold_outcome};
+
+    /// Coverage ledger: 128x128 surface tiles per env, one bit each.
+    const COVERAGE_TILE_GRID: u32 = 128;
+    /// Image samples per coverage pass: an 8x6 grid over the actual camera image.
+    const COVERAGE_SAMPLE_COLUMNS: usize = 8;
+    const COVERAGE_SAMPLE_ROWS: usize = 6;
+    const COVERAGE_SAMPLES: usize = COVERAGE_SAMPLE_COLUMNS * COVERAGE_SAMPLE_ROWS;
+
+    /// Clears env `i`'s coverage ledger.
+    #[inline]
+    unsafe fn clear_coverage(buffers: Buffers, i: usize) {
+        let mut word = 0usize;
+        while word < COVERAGE_WORDS {
+            unsafe { *buffers.coverage_seen.add(i * COVERAGE_WORDS + word) = 0; }
+            word += 1;
+        }
+    }
 
     /// Free-flight ceiling above the landable plane (metres): above the tallest towers.
     const FREE_CEILING: f32 = 100.0;
@@ -553,11 +571,7 @@ pub(crate) mod device {
             angular_velocity: pack(rates),
         };
         unsafe {
-            let mut word = 0usize;
-            while word < 512 {
-                *buffers.coverage_seen.add(i * 512 + word) = 0;
-                word += 1;
-            }
+            clear_coverage(buffers, i);
             *buffers.bodies.add(i) = body;
             *buffers.states.add(i) = state;
         }
@@ -976,8 +990,8 @@ pub(crate) mod device {
             done && !success);
 
         unsafe {
-            *buffers.episode_diagnostics.add(i * 3 + 1) = if done { st.observed_tiles as f32 } else { -1.0 };
-            *buffers.episode_diagnostics.add(i * 3 + 2) = if done { st.hold as f32 } else { -1.0 };
+            *buffers.episode_diagnostics.add(i * EPISODE_DIAGNOSTIC_DIM + DIAG_OBSERVED_AT_END) = if done { st.observed_tiles as f32 } else { -1.0 };
+            *buffers.episode_diagnostics.add(i * EPISODE_DIAGNOSTIC_DIM + DIAG_HOLD_AT_END) = if done { st.hold as f32 } else { -1.0 };
             *buffers.rewards.add(i) = reward;
             *buffers.done.add(i) = if done { 1.0 } else { 0.0 };
             *buffers.success.add(i) = if success { 1.0 } else { 0.0 };
@@ -1339,14 +1353,10 @@ pub(crate) mod device {
         st.rewarded_tiles = 0;
         st.seen = 0;
         st.reached = 0;
-        let mut word = 0usize;
-        while word < 512 {
-            unsafe { *buffers.coverage_seen.add(i * 512 + word) = 0; }
-            word += 1;
-        }
+        unsafe { clear_coverage(buffers, i); }
         unsafe {
-            *buffers.episode_diagnostics.add(i * 3 + 1) = -1.0;
-            *buffers.episode_diagnostics.add(i * 3 + 2) = -1.0;
+            *buffers.episode_diagnostics.add(i * EPISODE_DIAGNOSTIC_DIM + DIAG_OBSERVED_AT_END) = -1.0;
+            *buffers.episode_diagnostics.add(i * EPISODE_DIAGNOSTIC_DIM + DIAG_HOLD_AT_END) = -1.0;
         }
         unsafe {
             *buffers.states.add(i) = st;
@@ -1384,9 +1394,11 @@ pub(crate) mod device {
         let plane = args.width as usize * args.height as usize;
         let mut newly_seen = 0u32;
         let mut sample = 0usize;
-        while sample < 48 {
-            let x = ((sample % 8) * 2 + 1) * args.width as usize / 16;
-            let y = ((sample / 8) * 2 + 1) * args.height as usize / 12;
+        while sample < COVERAGE_SAMPLES {
+            let column = sample % COVERAGE_SAMPLE_COLUMNS;
+            let row = sample / COVERAGE_SAMPLE_COLUMNS;
+            let x = (2 * column + 1) * args.width as usize / (2 * COVERAGE_SAMPLE_COLUMNS);
+            let y = (2 * row + 1) * args.height as usize / (2 * COVERAGE_SAMPLE_ROWS);
             let pixel = i * plane + y * args.width as usize + x;
             let id = unsafe { *args.rendered.add(2 * args.pixels as usize + pixel) };
             let depth = f32::from_bits(unsafe { *args.rendered.add(args.pixels as usize + pixel) });
@@ -1398,11 +1410,12 @@ pub(crate) mod device {
                 let hit = add(eye, scale(ray, depth));
                 let h = config.city_half_extent;
                 if hit[0] >= -h && hit[0] < h && hit[2] >= -h && hit[2] < h {
-                    let tx = ((hit[0] + h) * (128.0 / (2.0 * h))) as u32;
-                    let tz = ((hit[2] + h) * (128.0 / (2.0 * h))) as u32;
-                    if tx < 128 && tz < 128 {
-                        let tile = tz * 128 + tx;
-                        let address = unsafe { buffers.coverage_seen.add(i * 512 + (tile / 32) as usize) };
+                    let tiles_per_side = COVERAGE_TILE_GRID as f32;
+                    let tx = ((hit[0] + h) * (tiles_per_side / (2.0 * h))) as u32;
+                    let tz = ((hit[2] + h) * (tiles_per_side / (2.0 * h))) as u32;
+                    if tx < COVERAGE_TILE_GRID && tz < COVERAGE_TILE_GRID {
+                        let tile = tz * COVERAGE_TILE_GRID + tx;
+                        let address = unsafe { buffers.coverage_seen.add(i * COVERAGE_WORDS + (tile / 32) as usize) };
                         let old = unsafe { *address };
                         let bit = 1u32 << (tile % 32);
                         if old & bit == 0 {
@@ -1416,7 +1429,7 @@ pub(crate) mod device {
         }
         st.observed_tiles += newly_seen;
         unsafe {
-            *buffers.episode_diagnostics.add(i * 3) = st.observed_tiles as f32;
+            *buffers.episode_diagnostics.add(i * EPISODE_DIAGNOSTIC_DIM + DIAG_OBSERVED_TILES) = st.observed_tiles as f32;
             *buffers.states.add(i) = st;
         }
     }
@@ -1436,9 +1449,9 @@ pub(crate) mod device {
             *buffers.oob.add(i) = 0.0;
             *buffers.bucket.add(i) = -1.0;
             *buffers.ended_hint.add(i) = -1.0;
-            *buffers.episode_diagnostics.add(i * 3) = 0.0;
-            *buffers.episode_diagnostics.add(i * 3 + 1) = -1.0;
-            *buffers.episode_diagnostics.add(i * 3 + 2) = -1.0;
+            *buffers.episode_diagnostics.add(i * EPISODE_DIAGNOSTIC_DIM + DIAG_OBSERVED_TILES) = 0.0;
+            *buffers.episode_diagnostics.add(i * EPISODE_DIAGNOSTIC_DIM + DIAG_OBSERVED_AT_END) = -1.0;
+            *buffers.episode_diagnostics.add(i * EPISODE_DIAGNOSTIC_DIM + DIAG_HOLD_AT_END) = -1.0;
             observe_env(buffers, config, i);
         }
     }

@@ -20,6 +20,21 @@ use sim_render::RENDER_TIMESTAMPS;
 /// CUDA events per step (see the module timeline).
 pub const MARKS: usize = 8;
 
+/// Indices of each stage group in `STAGES`.
+const STAGE_STEPS: usize = 0;
+const STAGE_HOST_ENQUEUE: usize = 1;
+const STAGE_WALL: usize = 2;
+/// The CUDA timeline spans (E0->E7 and the per-stage spans) start here.
+const STAGE_CUDA: usize = 3;
+const CUDA_SPANS: usize = 8;
+/// Index in the CUDA span array of the render handoff span (E3->E4).
+const CUDA_RENDER_HANDOFF: usize = 4;
+/// Vulkan pass times follow the CUDA spans; the handoff stage closes the list.
+const STAGE_VULKAN: usize = STAGE_CUDA + CUDA_SPANS;
+const VULKAN_STAGES: usize = 5;
+const STAGE_HANDOFF: usize = STAGE_VULKAN + VULKAN_STAGES;
+const _: () = assert!(STAGE_HANDOFF + 1 == STAGES.len());
+
 /// Stage means reported by `Profiler::report`, in this order (milliseconds unless noted).
 pub const STAGES: [&str; 17] = [
     "steps",                 // profiled steps in the window (count)
@@ -102,15 +117,16 @@ impl Profiler {
             span(6, 7)?];
         let vk = self.read_timestamps(device)?;
         let mut sample = [0.0; STAGES.len()];
-        sample[0] = 1.0;
-        sample[1] = self.enqueue_ms;
-        sample[2] = wall;
-        sample[3..11].copy_from_slice(&cuda);
+        sample[STAGE_STEPS] = 1.0;
+        sample[STAGE_HOST_ENQUEUE] = self.enqueue_ms;
+        sample[STAGE_WALL] = wall;
+        sample[STAGE_CUDA..STAGE_VULKAN].copy_from_slice(&cuda);
         if let Some(t) = vk {
             let ms = |a: usize, b: usize| (t[b].saturating_sub(t[a])) as f64 * self.period_ns * 1e-6;
             let (cull, cameras, pack, total) = (ms(0, 1), ms(2, 3), ms(4, 5), ms(0, 5));
-            sample[11..16].copy_from_slice(&[cull, cameras, pack, total, total - cull - cameras - pack]);
-            sample[16] = cuda[4] - total;
+            sample[STAGE_VULKAN..STAGE_HANDOFF]
+                .copy_from_slice(&[cull, cameras, pack, total, total - cull - cameras - pack]);
+            sample[STAGE_HANDOFF] = cuda[CUDA_RENDER_HANDOFF] - total;
         }
         for (sum, value) in self.sums.iter_mut().zip(sample) { *sum += value; }
         Ok(())
@@ -163,4 +179,21 @@ pub fn render_stats(commands: &[u32], counts: &[u32], draw_count: u32, scene_tri
     let cameras = counts.len().max(1) as f64;
     [f64::from(draw_count), scene_triangles as f64, counts.len() as f64, visible_draws as f64 / cameras,
         visible_triangles as f64 / cameras, max_triangles as f64, visible_draws as f64]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_stats_sums_visible_draws_and_triangles_per_camera() {
+        // Two draw slots per camera; each indirect command is 5 words with the index count first.
+        let draws = 2;
+        let mut commands = vec![0u32; 2 * draws * 5];
+        commands[0] = 6; // camera 0, slot 0: 2 triangles
+        commands[5] = 9; // camera 0, slot 1: 3 triangles
+        commands[10] = 3; // camera 1, slot 0: 1 triangle
+        let stats = render_stats(&commands, &[2, 1], draws as u32, 10);
+        assert_eq!(stats, [2.0, 10.0, 2.0, 1.5, 3.0, 5.0, 3.0]);
+    }
 }

@@ -3,12 +3,24 @@
 
 use cuda_device::cuda_module;
 
+/// Threads per block for every launch. Also the width of the reduction's shared arrays.
+pub(crate) const THREADS_PER_BLOCK: u32 = 256;
+
 #[cuda_module]
 pub(crate) mod device {
     use cuda_device::{SharedArray, float, kernel, thread};
     use sim_state::{BodyAction, BodyState, StepParams};
 
+    use super::THREADS_PER_BLOCK;
     use crate::ImageStatistics;
+
+    /// Rec. 709 luma weights (red, green, blue) applied to linear RGB.
+    const LUMA_RED: f32 = 0.2126;
+    const LUMA_GREEN: f32 = 0.7152;
+    const LUMA_BLUE: f32 = 0.0722;
+    /// RGBA8 channel scale to [0, 1].
+    const BYTE_SCALE: f32 = 1.0 / 255.0;
+    const REDUCE_LANES: usize = THREADS_PER_BLOCK as usize;
 
     /// One thread per body. Force and torque are world-frame; inertia is isotropic.
     ///
@@ -87,13 +99,12 @@ pub(crate) mod device {
         let camera = i / plane;
         let pixel = i % plane;
         let output = camera * 3 * plane + pixel;
-        let scale = 1.0 / 255.0;
         // SAFETY: validated shape and the kernel's disjoint allocation contract;
         // each thread owns one pixel in each of the three output planes.
         unsafe {
-            *rgb.add(output) = *rgba.add(i * 4) as f32 * scale;
-            *rgb.add(output + plane) = *rgba.add(i * 4 + 1) as f32 * scale;
-            *rgb.add(output + 2 * plane) = *rgba.add(i * 4 + 2) as f32 * scale;
+            *rgb.add(output) = *rgba.add(i * 4) as f32 * BYTE_SCALE;
+            *rgb.add(output + plane) = *rgba.add(i * 4 + 1) as f32 * BYTE_SCALE;
+            *rgb.add(output + 2 * plane) = *rgba.add(i * 4 + 2) as f32 * BYTE_SCALE;
         }
     }
 
@@ -110,11 +121,11 @@ pub(crate) mod device {
         statistics: *mut ImageStatistics,
         pixels_per_image: u32,
     ) {
-        static mut RED: SharedArray<f32, 256> = SharedArray::UNINIT;
-        static mut GREEN: SharedArray<f32, 256> = SharedArray::UNINIT;
-        static mut BLUE: SharedArray<f32, 256> = SharedArray::UNINIT;
-        static mut MINIMUM: SharedArray<f32, 256> = SharedArray::UNINIT;
-        static mut MAXIMUM: SharedArray<f32, 256> = SharedArray::UNINIT;
+        static mut RED: SharedArray<f32, REDUCE_LANES> = SharedArray::UNINIT;
+        static mut GREEN: SharedArray<f32, REDUCE_LANES> = SharedArray::UNINIT;
+        static mut BLUE: SharedArray<f32, REDUCE_LANES> = SharedArray::UNINIT;
+        static mut MINIMUM: SharedArray<f32, REDUCE_LANES> = SharedArray::UNINIT;
+        static mut MAXIMUM: SharedArray<f32, REDUCE_LANES> = SharedArray::UNINIT;
 
         // SAFETY: raw receivers avoid overlapping mutable references to shared
         // arrays. Per-slot ownership and barriers below govern all accesses.
@@ -139,13 +150,13 @@ pub(crate) mod device {
             let r = unsafe { *rgb.add(base + pixel) };
             let g = unsafe { *rgb.add(base + plane + pixel) };
             let b = unsafe { *rgb.add(base + 2 * plane + pixel) };
-            let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let luminance = LUMA_RED * r + LUMA_GREEN * g + LUMA_BLUE * b;
             red += r;
             green += g;
             blue += b;
             minimum = minimum.min(luminance);
             maximum = maximum.max(luminance);
-            pixel += 256;
+            pixel += REDUCE_LANES;
         }
         // SAFETY: every thread writes only its own initialized shared slot.
         unsafe {
@@ -156,7 +167,7 @@ pub(crate) mod device {
             *maximum_shared.add(lane) = maximum;
         }
         thread::sync_threads();
-        let mut stride = 128;
+        let mut stride = REDUCE_LANES / 2;
         while stride > 0 {
             if lane < stride {
                 // SAFETY: the previous barrier makes both slots visible. Active
@@ -183,7 +194,7 @@ pub(crate) mod device {
                 let b = *blue_shared * reciprocal_count;
                 *statistics.add(camera) = ImageStatistics {
                     mean_rgb: [r, g, b, 0.0],
-                    mean_luminance: 0.2126 * r + 0.7152 * g + 0.0722 * b,
+                    mean_luminance: LUMA_RED * r + LUMA_GREEN * g + LUMA_BLUE * b,
                     min_luminance: *minimum_shared,
                     max_luminance: *maximum_shared,
                     pixel_count: pixels_per_image,
