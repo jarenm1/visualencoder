@@ -10,8 +10,9 @@ from .features import RefreshedGoals
 from .memory import SpatialMemory, observe as observe_memory
 from .model import EXPLORE_COMMAND, GOAL_COMMAND, deterministic_action
 from .native import (
-    EPISODE_CURRENT_TILES, EPISODE_HOLD_LANE, EPISODE_TERMINAL_TILES, HOVER_ACTIONS, POSITION_SCALE,
-    PRIVILEGED_BOX_DISTANCE_LANE, PRIVILEGED_HOLD_LANE, TARGET_CLASS_LANE, patch_grid,
+    EPISODE_CURRENT_TILES, EPISODE_HOLD_LANE, EPISODE_TERMINAL_TILES, HOVER_ACTIONS, INITIAL_DISTANCE_LANE,
+    POSITION_SCALE, PRIVILEGED_BOX_DISTANCE_LANE, PRIVILEGED_HOLD_LANE, START_LANDED_LANE, TARGET_CLASS_LANE,
+    VELOCITY_LANES, patch_grid,
 )
 from .perception import patch_rays
 from .profiling import EVALUATE_EXPLORE_SCOPE, EVALUATE_SCOPE, gpu_range
@@ -145,7 +146,7 @@ def _heuristic_command(heuristic, env, hover, generator):
 
 
 def _record_stationary(tally, env):
-    speed = env.diagnostics[:, 10:13].square().sum(-1).sqrt()
+    speed = env.diagnostics[:, VELOCITY_LANES].square().sum(-1).sqrt()
     far = env.privileged[:, PRIVILEGED_BOX_DISTANCE_LANE] * POSITION_SCALE > STATIONARY_DISTANCE
     tally.stationary_away.add_(tally.active * ((speed < STATIONARY_SPEED) & far).float())
 
@@ -265,10 +266,10 @@ def evaluate(env, features, policy=None, heuristic=None, seed=0, no_gps=0.0, app
                               seed)
     goal_source = (RefreshedGoals(env, features, goals, goal_refresh_steps, category, float(category is not None))
                    if goals is not None else None)
-    start_landed = env.diagnostics[:, 19].clamp(0, 1).clone()
+    start_landed = env.diagnostics[:, START_LANDED_LANE].clamp(0, 1).clone()
     target_class = env.diagnostics[:, TARGET_CLASS_LANE].clone()
     initial_coverage = env.episode_diagnostics[:, EPISODE_CURRENT_TILES].clone()
-    initial_distance = env.diagnostics[:, 20].clone()
+    initial_distance = env.diagnostics[:, INITIAL_DISTANCE_LANE].clone()
     tally = _Tally.zeros(n, device)
     hold_steps = env.metadata["success"]["hold_steps"]
     arrival_steps = env.metadata["success"]["arrival_steps"]

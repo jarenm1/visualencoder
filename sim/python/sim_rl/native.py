@@ -30,7 +30,6 @@ PATCH = 16
 DIAGNOSTICS_WIDTH = 28
 # Per-env diagnostics lanes (sim-env metadata "diagnostics" layout).
 TARGET_CLASS_LANE = 14       # target class (layout index)
-LANDED_LANE = 18
 START_LANDED_LANE = 19
 INITIAL_DISTANCE_LANE = 20   # initial box distance (m)
 VELOCITY_LANES = slice(10, 13)
