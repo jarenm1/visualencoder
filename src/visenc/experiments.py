@@ -15,10 +15,48 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RUNS = ROOT / "runs" / "experiments"
 REPORTS = ROOT / "reports" / "experiments"
+DEFAULT_HELDOUT_REGION = ("0", "0", "245", "245")
 BASELINES = {
-    ("own", 0): "baseline", ("own", 1): "baseline-seed1",
-    ("mean", 0): "mean", ("mean", 1): "mean-seed1",
+    ("own", 0): "baseline",
+    ("own", 1): "baseline-seed1",
+    ("mean", 0): "mean",
+    ("mean", 1): "mean-seed1",
 }
+
+
+def _flatten_specs(groups: dict[str, list[str]]) -> list[str]:
+    return [spec for specs in groups.values() for spec in specs]
+
+
+def _expected_training_args(
+    data: list[str],
+    target: str,
+    steps: int,
+    seed: int,
+    *,
+    extra: str | None = None,
+    include_extra_batch_size: bool = True,
+) -> dict:
+    # 64 teacher/student images per optimizer step in both conditions:
+    # simulation-only = 32 poses x 2 looks; mixed = 24 x 2 + 16 real frames.
+    expected: dict = {
+        "data": data,
+        "views": ["random1", "random2"],
+        "pair_target": target,
+        "teacher": "lingbot:large",
+        "student": "lingbot:small",
+        "student_init": "pretrained",
+        "student_aug": True,
+        "steps": steps,
+        "batch_size": 24 if extra else 32,
+        "seed": seed,
+        "extra_images": extra,
+        "lr": 2e-4,
+        "warmup": min(1000, steps // 10),
+    }
+    if include_extra_batch_size:
+        expected["extra_batch_size"] = 16
+    return expected
 
 
 def execute(arguments: list[str], log: Path) -> None:
@@ -46,7 +84,10 @@ def completed_training(path: Path, expected: dict) -> bool:
             value = [str((ROOT / p).resolve()) for p in value]
         if got != value:
             raise ValueError(f"{path}: {key}={got!r}, expected {value!r}")
-    last = json.loads((path / "log.jsonl").read_text().splitlines()[-1])
+    lines = (path / "log.jsonl").read_text().splitlines()
+    if not lines:
+        raise ValueError(f"{path}: training incomplete; no destructive automatic restart")
+    last = json.loads(lines[-1])
     if last["step"] != expected["steps"] - 1 or not (path / "student").is_dir():
         raise ValueError(f"{path}: training incomplete; no destructive automatic restart")
     return True
@@ -54,18 +95,22 @@ def completed_training(path: Path, expected: dict) -> bool:
 
 def train_variant(name: str, data: list[str], target: str, seed: int, args, extra: str | None = None) -> str:
     out = RUNS / name
-    # 64 teacher/student images per optimizer step in both conditions:
-    # simulation-only = 32 poses x 2 looks; mixed = 24 x 2 + 16 real frames.
-    batch_size = 24 if extra else 32
-    expected = dict(data=data, views=["random1", "random2"], pair_target=target,
-                    teacher="lingbot:large", student="lingbot:small", student_init="pretrained",
-                    student_aug=True, steps=args.steps, batch_size=batch_size, seed=seed,
-                    extra_images=extra, extra_batch_size=16, lr=2e-4, warmup=min(1000, args.steps // 10))
+    expected = _expected_training_args(data, target, args.steps, seed, extra=extra)
+    batch_size = expected["batch_size"]
     if not completed_training(out, expected):
-        command = ["-m", "visenc.cli", "distill", "--data", *data, "--pair-target", target,
-                   "--teacher", "lingbot:large", "--student", "lingbot:small", "--steps", str(args.steps),
-                   "--batch-size", str(batch_size), "--seed", str(seed), "--workers", str(args.workers),
-                   "--warmup", str(expected["warmup"]), "--out", str(out)]
+        command = [
+            "-m", "visenc.cli", "distill",
+            "--data", *data,
+            "--pair-target", target,
+            "--teacher", "lingbot:large",
+            "--student", "lingbot:small",
+            "--steps", str(args.steps),
+            "--batch-size", str(batch_size),
+            "--seed", str(seed),
+            "--workers", str(args.workers),
+            "--warmup", str(expected["warmup"]),
+            "--out", str(out),
+        ]
         if extra:
             command += ["--extra-images", extra, "--extra-batch-size", "16"]
         execute(command, REPORTS / "logs" / f"{name}.train.log")
@@ -73,19 +118,23 @@ def train_variant(name: str, data: list[str], target: str, seed: int, args, extr
 
 
 def fixed_controls(args) -> dict[str, list[str]]:
-    specs = {"own": [], "mean": []}
+    specs: dict[str, list[str]] = {"own": [], "mean": []}
     for target in specs:
         for seed in args.seeds:
             old = ROOT / "runs" / BASELINES.get((target, seed), "not-an-existing-control")
-            expected = dict(data=["data/train-v2"], views=["random1", "random2"], pair_target=target,
-                            teacher="lingbot:large", student="lingbot:small", student_init="pretrained",
-                            student_aug=True, steps=args.steps, batch_size=32, seed=seed,
-                            extra_images=None, lr=2e-4, warmup=min(1000, args.steps // 10))
+            expected = _expected_training_args(
+                ["data/train-v2"], target, args.steps, seed, include_extra_batch_size=False
+            )
             if args.steps == 10000 and old.is_dir() and completed_training(old, expected):
                 spec = f"run:{old}"
             else:
-                spec = train_variant(f"fixed-{target}-seed{seed}-steps{args.steps}",
-                                     ["data/train-v2"], target, seed, args)
+                spec = train_variant(
+                    f"fixed-{target}-seed{seed}-steps{args.steps}",
+                    ["data/train-v2"],
+                    target,
+                    seed,
+                    args,
+                )
             specs[target].append(spec)
     return specs
 
@@ -107,23 +156,59 @@ def mixed(args) -> None:
     if train_sequences & val_sequences:
         raise ValueError("real-image train/validation video sequences overlap")
     controls = fixed_controls(args)
-    treatments = {target: [train_variant(f"mixed-{target}-seed{seed}-steps{args.steps}",
-                                         ["data/train-v2"], target, seed, args,
-                                         str(real / "train_rgb.npy")) for seed in args.seeds]
-                  for target in ("own", "mean")}
-    specs = ["lingbot:small", *sum(controls.values(), []), *sum(treatments.values(), [])]
-    save_protocol("mixed", dict(steps=args.steps, seeds=args.seeds, images_per_step=64,
-        controls=controls, treatments=treatments, sim_poses_per_step={"control": 32, "mixed": 24},
-        real_frames_per_step=16, unlabelled_source=str(real / "train_rgb.npy"),
-        training_sequences=sorted(train_sequences), validation_sequences=sorted(val_sequences),
-        labels_used_for_distillation=False,
-        interpretation="Real-data-assisted adaptation; equal image/optimizer budget, less simulator exposure."))
-    execute(["-m", "visenc.cli", "eval", "--data", "data/eval-v2", "--heldout-region", "0", "0", "245", "245",
-             "--batch-size", "16", "--encoders", *specs, "--out", str(REPORTS / "mixed/sim")],
-            REPORTS / "logs/mixed.sim.log")
-    execute(["-m", "visenc.cli", "real-eval", "--real", str(real), "--encoders", *specs,
-             "--baseline", "lingbot:small", "--out", str(REPORTS / "mixed/real")],
-            REPORTS / "logs/mixed.real.log")
+    treatments = {
+        target: [
+            train_variant(
+                f"mixed-{target}-seed{seed}-steps{args.steps}",
+                ["data/train-v2"],
+                target,
+                seed,
+                args,
+                str(real / "train_rgb.npy"),
+            )
+            for seed in args.seeds
+        ]
+        for target in ("own", "mean")
+    }
+    specs = ["lingbot:small", *_flatten_specs(controls), *_flatten_specs(treatments)]
+    save_protocol(
+        "mixed",
+        dict(
+            steps=args.steps,
+            seeds=args.seeds,
+            images_per_step=64,
+            controls=controls,
+            treatments=treatments,
+            sim_poses_per_step={"control": 32, "mixed": 24},
+            real_frames_per_step=16,
+            unlabelled_source=str(real / "train_rgb.npy"),
+            training_sequences=sorted(train_sequences),
+            validation_sequences=sorted(val_sequences),
+            labels_used_for_distillation=False,
+            interpretation="Real-data-assisted adaptation; equal image/optimizer budget, less simulator exposure.",
+        ),
+    )
+    execute(
+        [
+            "-m", "visenc.cli", "eval",
+            "--data", "data/eval-v2",
+            "--heldout-region", *DEFAULT_HELDOUT_REGION,
+            "--batch-size", "16",
+            "--encoders", *specs,
+            "--out", str(REPORTS / "mixed/sim"),
+        ],
+        REPORTS / "logs/mixed.sim.log",
+    )
+    execute(
+        [
+            "-m", "visenc.cli", "real-eval",
+            "--real", str(real),
+            "--encoders", *specs,
+            "--baseline", "lingbot:small",
+            "--out", str(REPORTS / "mixed/real"),
+        ],
+        REPORTS / "logs/mixed.real.log",
+    )
 
 
 def geometry(args) -> None:
@@ -131,20 +216,54 @@ def geometry(args) -> None:
     manifest = json.loads(manifest_path.read_text())
     controls = fixed_controls(args)
     training = manifest["arms"]["multi"]["train"]
-    treatments = {target: [train_variant(f"geometry-multi-{target}-seed{seed}-steps{args.steps}",
-                                          training, target, seed, args) for seed in args.seeds]
-                  for target in ("own", "mean")}
-    save_protocol("geometry", dict(steps=args.steps, seeds=args.seeds, images_per_step=64,
-        manifest=str(manifest_path), controls=controls, treatments=treatments,
-        probe_protocol="Fit familiar canonical only; apply unchanged to heldout geometry and appearance."))
+    treatments = {
+        target: [
+            train_variant(
+                f"geometry-multi-{target}-seed{seed}-steps{args.steps}",
+                training,
+                target,
+                seed,
+                args,
+            )
+            for seed in args.seeds
+        ]
+        for target in ("own", "mean")
+    }
+    save_protocol(
+        "geometry",
+        dict(
+            steps=args.steps,
+            seeds=args.seeds,
+            images_per_step=64,
+            manifest=str(manifest_path),
+            controls=controls,
+            treatments=treatments,
+            probe_protocol="Fit familiar canonical only; apply unchanged to heldout geometry and appearance.",
+        ),
+    )
     for arm, groups in (("fixed", controls), ("multi", treatments)):
-        specs = ["lingbot:small", *sum(groups.values(), [])]
-        execute(["-m", "visenc.geometry", "eval", "--manifest", str(manifest_path), "--arm", arm,
-                 "--encoders", *specs, "--batch-size", "16", "--out", str(REPORTS / f"geometry/{arm}")],
-                REPORTS / "logs" / f"geometry.{arm}.log")
-    specs = ["lingbot:small", *sum(controls.values(), []), *sum(treatments.values(), [])]
-    execute(["-m", "visenc.cli", "real-eval", "--encoders", *specs, "--baseline", "lingbot:small",
-             "--out", str(REPORTS / "geometry/real")], REPORTS / "logs/geometry.real.log")
+        specs = ["lingbot:small", *_flatten_specs(groups)]
+        execute(
+            [
+                "-m", "visenc.geometry", "eval",
+                "--manifest", str(manifest_path),
+                "--arm", arm,
+                "--encoders", *specs,
+                "--batch-size", "16",
+                "--out", str(REPORTS / f"geometry/{arm}"),
+            ],
+            REPORTS / "logs" / f"geometry.{arm}.log",
+        )
+    specs = ["lingbot:small", *_flatten_specs(controls), *_flatten_specs(treatments)]
+    execute(
+        [
+            "-m", "visenc.cli", "real-eval",
+            "--encoders", *specs,
+            "--baseline", "lingbot:small",
+            "--out", str(REPORTS / "geometry/real"),
+        ],
+        REPORTS / "logs/geometry.real.log",
+    )
 
 
 def main() -> None:

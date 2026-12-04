@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .data import Split
-from .models import Encoder, load_encoder
+from .models import PATCH, Encoder, load_encoder
 
 OPSET = 17
 
@@ -89,14 +89,25 @@ def quantize_int8(encoder: Encoder, calib: torch.Tensor, device: torch.device, b
 
 
 def export_onnx(model: nn.Module, path: Path, height: int, width: int) -> None:
-    """Exports from CPU: tracing ModelOpt's fake-quant ops on CUDA segfaults without its CUDA extension
-    (which needs ninja + nvcc). The TorchScript exporter is used because the dynamo exporter emits an
-    opset-18 Split attribute that ONNX Runtime rejects at opset 17."""
+    """Export `model` to ONNX from CPU.
+
+    Tracing ModelOpt's fake-quant ops on CUDA segfaults without its CUDA extension
+    (which needs ninja + nvcc). The TorchScript exporter is used because the dynamo
+    exporter emits an opset-18 Split attribute that ONNX Runtime rejects at opset 17.
+    Moves `model` to CPU in place if it is not already there; callers should move
+    models to CPU explicitly rather than relying on this side effect.
+    """
     model = model.cpu()
     torch.onnx.export(
-        model, (torch.rand(1, 3, height, width),), str(path), input_names=["image"], output_names=["cls", "patches"],
-        opset_version=OPSET, dynamo=False, do_constant_folding=True,
-    )  # fmt: skip
+        model,
+        (torch.rand(1, 3, height, width),),
+        str(path),
+        input_names=["image"],
+        output_names=["cls", "patches"],
+        opset_version=OPSET,
+        dynamo=False,
+        do_constant_folding=True,
+    )
 
 
 def mean_cosine(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -109,6 +120,55 @@ def onnx_outputs(path: Path, images: torch.Tensor) -> list[torch.Tensor]:
     sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
     outs = [sess.run(None, {"image": images[i : i + 1].numpy()}) for i in range(len(images))]
     return [torch.from_numpy(np.concatenate([o[k] for o in outs])) for k in range(2)]
+
+
+def _export_and_check_onnx(
+    model: nn.Module, path: Path, check: torch.Tensor, height: int, width: int
+) -> list[torch.Tensor]:
+    export_onnx(model, path, height, width)
+    return onnx_outputs(path, check)
+
+
+def _build_deploy_metadata(
+    encoder_spec: str,
+    dim: int,
+    height: int,
+    width: int,
+    calib_split: str,
+    calib_count: int,
+    ref: tuple[torch.Tensor, torch.Tensor],
+    fp32_onnx: list[torch.Tensor],
+    sim: tuple[torch.Tensor, torch.Tensor],
+    int8_onnx: list[torch.Tensor],
+) -> dict:
+    names = ("cls", "patches")
+    return {
+        "encoder": encoder_spec,
+        "dim": dim,
+        "input": {
+            "shape": [1, 3, height, width],
+            "dtype": "float32",
+            "range": "[0,1] RGB, ImageNet normalisation inside",
+        },
+        "outputs": {
+            "cls": [1, dim],
+            "patches": [1, (height // PATCH) * (width // PATCH), dim],
+        },
+        "calibration": {
+            "split": calib_split,
+            "images": calib_count,
+            "config": "SmoothQuant INT8, LayerNorm inputs FP16",
+        },
+        "cosine_to_pytorch_fp32": {
+            "onnx_fp32": {n: mean_cosine(fp32_onnx[k], ref[k]) for k, n in enumerate(names)},
+            "simulated_int8": {n: mean_cosine(sim[k], ref[k]) for k, n in enumerate(names)},
+            "onnx_int8": {n: mean_cosine(int8_onnx[k], ref[k]) for k, n in enumerate(names)},
+        },
+        "trtexec": {
+            "fp16": "trtexec --onnx=encoder.onnx --fp16 --saveEngine=encoder_fp16.engine",
+            "int8": "trtexec --onnx=encoder_int8.onnx --int8 --fp16 --saveEngine=encoder_int8.engine",
+        },
+    }
 
 
 def run(args: argparse.Namespace) -> None:
@@ -125,35 +185,30 @@ def run(args: argparse.Namespace) -> None:
     with torch.no_grad():
         ref = encoder(check)
 
-    export_onnx(encoder, out / "encoder.onnx", height, width)
-    fp32_onnx = onnx_outputs(out / "encoder.onnx", check)
+    fp32_onnx = _export_and_check_onnx(encoder, out / "encoder.onnx", check, height, width)
 
     calib = calibration_images(split, args.calib_count)
     with torch.no_grad():
         quantized = quantize_int8(encoder.to(device), calib, device)  # in place: `encoder` is now quantized
     mto.save(quantized, out / "int8_modelopt.pth")
-    export_onnx(quantized, out / "encoder_int8.onnx", height, width)
+
+    quantized = quantized.cpu()
+    int8_onnx = _export_and_check_onnx(quantized, out / "encoder_int8.onnx", check, height, width)
     with torch.no_grad():
         sim = quantized(check)
-    int8_onnx = onnx_outputs(out / "encoder_int8.onnx", check)
 
-    names = ("cls", "patches")
-    meta = {
-        "encoder": args.encoder,
-        "dim": dim,
-        "input": {"shape": [1, 3, height, width], "dtype": "float32", "range": "[0,1] RGB, ImageNet normalisation inside"},
-        "outputs": {"cls": [1, dim], "patches": [1, (height // 16) * (width // 16), dim]},
-        "calibration": {"split": str(args.calib), "images": args.calib_count, "config": "SmoothQuant INT8, LayerNorm inputs FP16"},
-        "cosine_to_pytorch_fp32": {
-            "onnx_fp32": {n: mean_cosine(fp32_onnx[k], ref[k]) for k, n in enumerate(names)},
-            "simulated_int8": {n: mean_cosine(sim[k], ref[k]) for k, n in enumerate(names)},
-            "onnx_int8": {n: mean_cosine(int8_onnx[k], ref[k]) for k, n in enumerate(names)},
-        },
-        "trtexec": {
-            "fp16": "trtexec --onnx=encoder.onnx --fp16 --saveEngine=encoder_fp16.engine",
-            "int8": "trtexec --onnx=encoder_int8.onnx --int8 --fp16 --saveEngine=encoder_int8.engine",
-        },
-    }
+    meta = _build_deploy_metadata(
+        args.encoder,
+        dim,
+        height,
+        width,
+        str(args.calib),
+        args.calib_count,
+        ref,
+        fp32_onnx,
+        sim,
+        int8_onnx,
+    )
     (out / "deploy.json").write_text(json.dumps(meta, indent=2))
     print(json.dumps(meta, indent=2))
 
