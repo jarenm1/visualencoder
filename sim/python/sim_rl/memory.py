@@ -26,16 +26,23 @@ from .perception import ground_prior, patch_rays
 
 GRID = 128                       # allocentric cells per side
 CELL = 1.5                       # metres per allocentric cell (+-96 m)
+CENTRE = GRID // 2               # allocentric cell index of the start position
+CELL_CENTRE = 0.5                # a cell's index is its lower corner; the centre is half a cell on
 EGO = 32                         # ego crop cells per side
 EGO_RADIUS = 48.0                # metres from the drone to the crop edge
-CHANNELS = 2                     # goal evidence, looked-at
+CHANNELS = 2
+EVIDENCE_CHANNEL, LOOKED_CHANNEL = 0, 1   # goal evidence; looked-at
 CANDIDATE_WIDTH = 4              # forward, right, distance (/EGO_RADIUS), evidence
 VIEW_GRID = (3, 5)               # depth view cells: rows top..bottom, columns left..right
 VIEW_WIDTH = VIEW_GRID[0] * VIEW_GRID[1]
 VIEW_RANGE_M = 60.0              # farther (or no surface) reads as 0 nearness
-FREE_FRACTIONS = (0.25, 0.5, 0.75)
+FREE_FRACTIONS = (0.25, 0.5, 0.75)   # samples along each ray before the hit (cells marked looked-at)
+HIT_FRACTION = 1.0               # the ray's hit point, the only sample that writes evidence
 CANDIDATE_FLOOR = 0.05           # weaker best evidence reports no candidate
+NO_EVIDENCE = -1.0               # scatter sentinel for cells no patch hit this frame
 RATE_SCALE, VELOCITY_SCALE = 3.5, 5.0   # proprio normalisation (native sensors 3-5, 6-8)
+# Native proprio lanes read by the dead reckoning: gravity (body frame), body rates, body velocity.
+GRAVITY_LANES, RATE_LANES, VELOCITY_LANES = slice(0, 3), slice(3, 6), slice(6, 9)
 
 
 class SpatialMemory:
@@ -45,8 +52,10 @@ class SpatialMemory:
         self.position = torch.zeros((n, 2), device=device)
         self.yaw = torch.zeros(n, device=device)
         self.rays = patch_rays(grid_h, grid_w, camera, device)                 # [P, 3]
-        self.fractions = torch.tensor((*FREE_FRACTIONS, 1.0), device=device)  # [S]
+        self.fractions = torch.tensor((*FREE_FRACTIONS, HIT_FRACTION), device=device)  # [S]
         self.offsets = torch.arange(n, device=device)[:, None, None] * GRID * GRID
+        # Set by update() and observe(): this frame's patch hits, predicted depth and perception classes.
+        self.points = self.depth = self.classes = None
 
     def reset(self, starts):
         keep = (starts < 0.5).float()
@@ -56,9 +65,17 @@ class SpatialMemory:
 
     def update(self, proprio, depth, evidence):
         """proprio [n, 19] (native sensors), depth [n, P] metres (0: none), evidence [n, P] in [0, 1]."""
+        forward, right, heading, side = self._advance_pose(proprio)
+        reach = self._patch_reach(depth, forward, right, heading, side)        # [n, P, 2]
+        self.points = self.position[:, None] + reach                            # this frame's patch hits
+        self._scatter(depth, reach, evidence)
+
+    def _advance_pose(self, proprio):
+        """Dead-reckons yaw and position over one control step. Returns the body's level forward and
+        right axes (world-up frame) and the memory-frame heading and side unit vectors."""
         dt = 1.0 / CONTROL_HZ
-        up = F.normalize(-proprio[:, 0:3], dim=-1)
-        rates, velocity = proprio[:, 3:6] * RATE_SCALE, proprio[:, 6:9] * VELOCITY_SCALE
+        up = F.normalize(-proprio[:, GRAVITY_LANES], dim=-1)
+        rates, velocity = proprio[:, RATE_LANES] * RATE_SCALE, proprio[:, VELOCITY_LANES] * VELOCITY_SCALE
         body_forward = torch.tensor([0.0, 0.0, -1.0], device=self.device).expand_as(up)
         rise = (body_forward * up).sum(-1, keepdim=True)                       # vertical part of forward
         forward = F.normalize(body_forward - rise * up, dim=-1)                 # level heading, body frame
@@ -66,41 +83,52 @@ class SpatialMemory:
         # Heading rate of the body's forward axis projected on the ground (not omega . up, which
         # drifts whenever the body is tilted while it pitches or rolls).
         level = (1 - rise.square()).clamp_min(1e-4).sqrt()
-        self.yaw.add_(((rates * up).sum(-1) - (rise * (rates * forward).sum(-1, keepdim=True) / level).squeeze(-1)) * dt)
+        heading_rate = (rates * up).sum(-1) - (rise * (rates * forward).sum(-1, keepdim=True) / level).squeeze(-1)
+        self.yaw.add_(heading_rate * dt)
         heading = torch.stack((self.yaw.cos(), self.yaw.sin()), -1)
         side = torch.stack((self.yaw.sin(), -self.yaw.cos()), -1)
-        self.position.add_(dt * ((velocity * forward).sum(-1, keepdim=True) * heading
-                                 + (velocity * right).sum(-1, keepdim=True) * side))
+        ground_speed = ((velocity * forward).sum(-1, keepdim=True) * heading
+                        + (velocity * right).sum(-1, keepdim=True) * side)
+        self.position.add_(dt * ground_speed)
+        return forward, right, heading, side
 
+    def _patch_reach(self, depth, forward, right, heading, side):
+        """[n, P, 2] memory-frame offset from the drone to each patch's predicted hit."""
         offset = self.rays[None] * depth[..., None]                             # [n, P, 3]
         along = (offset * forward[:, None]).sum(-1, keepdim=True)
         across = (offset * right[:, None]).sum(-1, keepdim=True)
-        reach = along * heading[:, None] + across * side[:, None]               # [n, P, 2]
-        self.points = self.position[:, None] + reach                            # this frame's patch hits
-        points = self.position[:, None, None] + self.fractions[None, None, :, None] * reach[:, :, None]
-        values = torch.where(self.fractions == 1.0, evidence[..., None], torch.zeros_like(evidence[..., None]))
-        cells = (points / CELL).floor().long() + GRID // 2                      # [n, P, S, 2]
+        return along * heading[:, None] + across * side[:, None]
+
+    def _scatter(self, depth, reach, evidence):
+        """Writes each hit patch's evidence into its cell (replacing the cell's older value), and marks
+        the cells along the ray up to the hit as looked-at."""
+        samples = self.position[:, None, None] + self.fractions[None, None, :, None] * reach[:, :, None]
+        hit_evidence = torch.where(self.fractions == HIT_FRACTION, evidence[..., None],
+                                   torch.zeros_like(evidence[..., None]))
+        cells = (samples / CELL).floor().long() + CENTRE                        # [n, P, S, 2]
         valid = (depth[..., None] > 0) & (cells >= 0).all(-1) & (cells < GRID).all(-1)
         flat = (self.offsets + cells[..., 1] * GRID + cells[..., 0])[valid]
-        current = torch.full((self.n * GRID * GRID,), -1.0, device=self.device)
-        current.scatter_reduce_(0, flat, values[valid], reduce="amax")
+        current = torch.full((self.n * GRID * GRID,), NO_EVIDENCE, device=self.device)
+        current.scatter_reduce_(0, flat, hit_evidence[valid], reduce="amax")
         current = current.view(self.n, GRID, GRID)
         observed = current >= 0
-        self.map[:, 0] = torch.where(observed, current, self.map[:, 0])
-        self.map[:, 1] = torch.maximum(self.map[:, 1], observed.float())
+        self.map[:, EVIDENCE_CHANNEL] = torch.where(observed, current, self.map[:, EVIDENCE_CHANNEL])
+        self.map[:, LOOKED_CHANNEL] = torch.maximum(self.map[:, LOOKED_CHANNEL], observed.float())
 
     def ego(self):
         """[n, CHANNELS, EGO, EGO]: heading-aligned crop, forward up, drone at the centre."""
+        # Map metres -> normalized [-1, 1] coordinates over the whole map.
         scale, (c, s) = 2.0 / (GRID * CELL), (self.yaw.cos(), self.yaw.sin())
-        theta = torch.stack((torch.stack((scale * EGO_RADIUS * s, -scale * EGO_RADIUS * c, scale * self.position[:, 0]), -1),
-                             torch.stack((-scale * EGO_RADIUS * c, -scale * EGO_RADIUS * s, scale * self.position[:, 1]), -1)), 1)
+        radius = scale * EGO_RADIUS
+        theta = torch.stack((torch.stack((radius * s, -radius * c, scale * self.position[:, 0]), -1),
+                             torch.stack((-radius * c, -radius * s, scale * self.position[:, 1]), -1)), 1)
         grid = F.affine_grid(theta, [self.n, CHANNELS, EGO, EGO], align_corners=False)
         return F.grid_sample(self.map, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
 
     def candidate(self):
         """[n, 4]: strongest evidence cell as (forward, right, distance) / EGO_RADIUS and its evidence."""
-        value, index = self.map[:, 0].flatten(1).max(-1)
-        cell = torch.stack((index % GRID, index // GRID), -1).float() - GRID // 2 + 0.5
+        value, index = self.map[:, EVIDENCE_CHANNEL].flatten(1).max(-1)
+        cell = torch.stack((index % GRID, index // GRID), -1).float() - CENTRE + CELL_CENTRE
         relative = cell * CELL - self.position
         heading = torch.stack((self.yaw.cos(), self.yaw.sin()), -1)
         side = torch.stack((self.yaw.sin(), -self.yaw.cos()), -1)
@@ -131,6 +159,7 @@ def observe(policy, memory, cls, tokens, goal, proprio, starts, goal_mask=None):
     without a goal (explore commands)."""
     memory.reset(starts)
     _, logits = policy.attention(goal, cls, tokens)
+    # Per patch: P(target here) against the "not in view" logit (the last column).
     evidence = torch.sigmoid(logits[:, :-1] - logits[:, -1:])
     if goal_mask is not None:
         evidence = evidence * goal_mask[:, None]

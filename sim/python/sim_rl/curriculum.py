@@ -17,6 +17,8 @@ PROMOTE, DEMOTE = 0.70, 0.25
 STEP_UP, STEP_BACK = 0.05, 0.025
 EMA_ALPHA = 0.05
 MODES = ("adaptive", "uniform")
+# Lane of the randomized-appearance strength in the curriculum tensor (native field 11).
+APPEARANCE_LANE = 4
 
 
 def fixed_lanes(device, weights=UNIFORM_WEIGHTS, no_gps=0.0, appearance=1.0, coarse=0.0, wrong=0.0):
@@ -33,21 +35,26 @@ def update_weights(weights, ema, floors):
     no host decision or sync occurs.
     """
     result = weights.clone()
-    for lower in (0, 1):
+    for lower in range(len(BUCKETS) - 1):
         upper = lower + 1
         can_promote = (ema[lower] >= PROMOTE) & (result[lower] - STEP_UP >= floors[lower])
-        move = torch.where(can_promote, torch.full_like(result[lower], STEP_UP),
-                           torch.zeros_like(result[lower]))
-        result[lower] = result[lower] - move
-        result[upper] = result[upper] + move
+        promoted = torch.where(can_promote, torch.full_like(result[lower], STEP_UP),
+                               torch.zeros_like(result[lower]))
+        result[lower] = result[lower] - promoted
+        result[upper] = result[upper] + promoted
         can_demote = (ema[upper] < DEMOTE) & (result[upper] > floors[upper])
-        back = torch.where(can_demote,
-                           torch.minimum(torch.full_like(result[upper], STEP_BACK),
-                                         result[upper] - floors[upper]),
-                           torch.zeros_like(result[upper]))
-        result[upper] = result[upper] - back
-        result[lower] = result[lower] + back
+        demoted = torch.where(can_demote,
+                              torch.minimum(torch.full_like(result[upper], STEP_BACK),
+                                            result[upper] - floors[upper]),
+                              torch.zeros_like(result[upper]))
+        result[upper] = result[upper] - demoted
+        result[lower] = result[lower] + demoted
     return result / result.sum()
+
+
+def _check_fraction(name, value):
+    if not 0.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be in [0, 1]")
 
 
 class Curriculum:
@@ -58,9 +65,9 @@ class Curriculum:
         if mode not in MODES:
             raise ValueError(f"curriculum must be one of {MODES}")
         for name, value in (("no_gps_fraction", no_gps_fraction), ("appearance", appearance),
-                            ("coarse_hint_fraction", coarse_hint_fraction), ("wrong_hint_fraction", wrong_hint_fraction)):
-            if not 0.0 <= value <= 1.0:
-                raise ValueError(f"{name} must be in [0, 1]")
+                            ("coarse_hint_fraction", coarse_hint_fraction),
+                            ("wrong_hint_fraction", wrong_hint_fraction)):
+            _check_fraction(name, value)
         if coarse_hint_fraction + wrong_hint_fraction > 1.0:
             raise ValueError("coarse and wrong hint fractions must sum to at most 1")
         self.mode = mode
@@ -69,19 +76,20 @@ class Curriculum:
         self.floors = torch.tensor(FLOORS, device=device, dtype=torch.float32)
         self.fixed = torch.tensor([no_gps_fraction, appearance, coarse_hint_fraction, wrong_hint_fraction],
                                   device=device, dtype=torch.float32)
-        self.ema = torch.zeros(3, device=device, dtype=torch.float32)
-        self.seen = torch.zeros(3, device=device, dtype=torch.bool)
+        self.ema = torch.zeros(len(BUCKETS), device=device, dtype=torch.float32)
+        self.seen = torch.zeros(len(BUCKETS), device=device, dtype=torch.bool)
 
     def lanes(self):
-        """float32[7] device tensor: bucket weights then the fixed lanes (device cat, no host transfer)."""
+        """float32 device tensor of the curriculum lanes: bucket weights then the fixed lanes (device
+        cat, no host transfer)."""
         return torch.cat((self.weights, self.fixed))
 
     def observe(self, counts, successes):
         """counts, successes: float32 [3] tensors of completed episodes per bucket this rollout."""
         observed = counts > 0
         rate = 1 - (1 - EMA_ALPHA) ** counts
-        mean = successes / counts.clamp_min(1)
-        updated = torch.where(self.seen, self.ema + rate * (mean - self.ema), mean)
+        success_rate = successes / counts.clamp_min(1)
+        updated = torch.where(self.seen, self.ema + rate * (success_rate - self.ema), success_rate)
         self.ema = torch.where(observed, updated, self.ema)
         self.seen = self.seen | observed
 
